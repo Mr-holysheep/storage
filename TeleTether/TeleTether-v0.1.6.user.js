@@ -37,8 +37,12 @@
   let listStates = new WeakMap();
   let activeListStates = new Set();
   let sourceHints = new Map();
-  let dialogSaveMeta = new Map();
-  let domainHookStatus = {firstSeenMessage: false, existingDialogMessage: false, dialogSaveSnapshot: false, confirmedInviteJoin: false, selfGroupJoin: false, restoredMembership: false, channelMembershipUpdate: false};
+  let knownPeers = new Map();
+  let pendingInviteImports = [];
+  let domainHookStatus = {rootScopeDispatch: false, joinChannel: false, addSelfToGroup: false, importChatInvite: false};
+  let patchedRootScopes = new WeakSet();
+  let patchedManagerHubs = new WeakSet();
+  let MAX_KNOWN_PEERS = 5000;
   let SOURCE_EVIDENCE_TTL = 120000;
   let MAX_SOURCE_EVIDENCE = 500;
 
@@ -254,31 +258,148 @@
     }
   }
 
-  function markDialogSaveMeta(peerId, existedBefore, dialog) {
+  function rememberKnownPeer(peerId, source) {
     let key = normalizePeerId(peerId);
     if (key === null) {
       return;
     }
-    dialogSaveMeta.set(key, {
-      peerId: key,
-      existedBefore: existedBefore,
-      dialogType: dialog && dialog._,
-      topMessage: dialog && dialog.top_message,
-      at: Date.now()
+    knownPeers.delete(key);
+    knownPeers.set(key, {at: Date.now(), source: source || 'list'});
+    while (knownPeers.size > MAX_KNOWN_PEERS) {
+      knownPeers.delete(knownPeers.keys().next().value);
+    }
+  }
+
+  function hasKnownPeer(peerId) {
+    let key = normalizePeerId(peerId);
+    if (key === null) {
+      return false;
+    }
+    let item = knownPeers.get(key);
+    if (!item) {
+      return false;
+    }
+    knownPeers.delete(key);
+    knownPeers.set(key, item);
+    return true;
+  }
+
+  function isOwnPeer(peerId) {
+    let myId = page.rootScope && page.rootScope.myId;
+    return myId !== undefined && myId !== null && String(peerId) === String(myId);
+  }
+
+  function toChatPeerId(chatId) {
+    let id = Number(chatId);
+    return Number.isFinite(id) && id !== 0 ? -Math.abs(id) : null;
+  }
+
+  function isInactiveParticipant(participant) {
+    if (!participant || participant._ === 'channelParticipantLeft' || (participant.pFlags && participant.pFlags.left)) {
+      return true;
+    }
+    return participant._ === 'channelParticipantBanned' &&
+      !!(participant.banned_rights && participant.banned_rights.pFlags && participant.banned_rights.pFlags.view_messages);
+  }
+
+  function markMessageSource(message) {
+    if (!message || message.peerId === undefined || message.peerId === null) {
+      return;
+    }
+    let peerId = message.peerId;
+    let action = message._ === 'messageService' && message.action ? message.action : null;
+    let actionType = action && action._;
+    let selfInUsers = action && Array.isArray(action.users) && action.users.some(function(userId) {
+      return isOwnPeer(userId);
     });
-    pruneEvidenceMap(dialogSaveMeta);
-    recordMutation('dialog.save', {
-      peerId: key,
-      existedBefore: existedBefore,
-      dialogType: dialog && dialog._
-    }, null, 3);
+    let selfJoinActions = [
+      'messageActionChatJoined',
+      'messageActionChatJoinedYou',
+      'messageActionChatReturn',
+      'messageActionChatReturnYou',
+      'messageActionChatJoinedByLink',
+      'messageActionChatJoinedByRequest',
+      'messageActionChatJoinedViaCommunity'
+    ];
+    if (actionType === 'messageActionChatAddUser' || actionType === 'messageActionChatAddUsers' || selfInUsers) {
+      if (selfInUsers) {
+        markSourceHint(peerId, 'CONFIRMED_JOIN', 'RootScope.history_multiappend:service-add-self', {
+          action: actionType
+        });
+        return;
+      }
+    }
+    if (selfJoinActions.includes(actionType) && isOwnPeer(message.fromId)) {
+      markSourceHint(peerId, 'CONFIRMED_JOIN', 'RootScope.history_multiappend:service-join-self', {
+        action: actionType
+      });
+      return;
+    }
+
+    let numericPeerId = Number(peerId);
+    if (Number.isFinite(numericPeerId) && numericPeerId > 0 && !isOwnPeer(peerId)) {
+      if (!hasKnownPeer(peerId)) {
+        markSourceHint(peerId, 'FIRST_SEEN_MESSAGE', 'RootScope.history_multiappend:new-user-peer', {
+          messageId: message.id !== undefined ? message.id : message.mid,
+          outgoing: !!(message.pFlags && message.pFlags.out)
+        });
+      } else {
+        markSourceHint(peerId, 'EXISTING_ACTIVITY', 'RootScope.history_multiappend:known-user-peer', {
+          messageId: message.id !== undefined ? message.id : message.mid
+        });
+      }
+    } else if (hasKnownPeer(peerId)) {
+      markSourceHint(peerId, 'EXISTING_ACTIVITY', 'RootScope.history_multiappend:known-chat-peer', {
+        messageId: message.id !== undefined ? message.id : message.mid
+      });
+    }
+  }
+
+  function markChannelMembership(update) {
+    if (!update || !isOwnPeer(update.user_id) || !update.new_participant || isInactiveParticipant(update.new_participant)) {
+      return;
+    }
+    if (!isInactiveParticipant(update.prev_participant)) {
+      return;
+    }
+    let peerId = toChatPeerId(update.channel_id);
+    if (peerId !== null) {
+      markSourceHint(peerId, 'CONFIRMED_JOIN', 'RootScope.chat_participant:self-joined', {
+        previousParticipant: update.prev_participant && update.prev_participant._,
+        newParticipant: update.new_participant._
+      });
+    }
+  }
+
+  function findNewInviteDialog(dialogMap) {
+    if (!pendingInviteImports.length || !(dialogMap instanceof Map)) {
+      return;
+    }
+    let intent = pendingInviteImports[pendingInviteImports.length - 1];
+    if (Date.now() - intent.at > SOURCE_EVIDENCE_TTL) {
+      pendingInviteImports = pendingInviteImports.filter(function(item) {
+        return Date.now() - item.at <= SOURCE_EVIDENCE_TTL;
+      });
+      return;
+    }
+    for (let [peerId, value] of dialogMap) {
+      let dialog = value && value.dialog;
+      if (!dialog || dialog.peerId === undefined || Number(dialog.peerId) >= 0 || hasKnownPeer(dialog.peerId)) {
+        continue;
+      }
+      markSourceHint(dialog.peerId, 'CONFIRMED_JOIN', 'RootScope.dialogs_multiupdate:invite-import', {
+        dialogType: dialog._
+      });
+      intent.matched = true;
+      intent.peerId = String(dialog.peerId);
+      return;
+    }
   }
 
   function classifyAddition(dialog) {
     let peerId = dialog && dialog.peerId;
     let hint = getEvidence(sourceHints, peerId);
-    let saveMeta = getEvidence(dialogSaveMeta, peerId);
-    let existedBefore = saveMeta ? saveMeta.existedBefore : null;
+    let known = hasKnownPeer(peerId);
     let result = {
       peerId: normalizePeerId(peerId),
       classification: 'UNKNOWN',
@@ -286,29 +407,225 @@
       reason: 'no-reliable-source',
       sourceEvent: hint ? hint.sourceEvent : null,
       sourceCategory: hint ? hint.category : null,
-      existedBefore: existedBefore,
+      knownBefore: known,
       evidenceAgeMs: hint ? Date.now() - hint.at : null
     };
 
     if (hint && hint.category === 'CONFIRMED_JOIN') {
       result.classification = 'CONFIRMED_NEW';
       result.action = 'allow';
-      result.reason = 'confirmed-join-action';
-    } else if (hint && hint.category === 'FIRST_SEEN_MESSAGE' && existedBefore !== true) {
+      result.reason = 'confirmed-membership-or-invite-event';
+    } else if (known) {
+      result.classification = 'KNOWN_EXISTING';
+      result.reason = 'peer-was-already-present-in-a-chat-list';
+    } else if (hint && hint.category === 'FIRST_SEEN_MESSAGE') {
       result.classification = 'FIRST_SEEN';
       result.action = 'allow';
-      result.reason = 'new-message-without-existing-dialog';
+      result.reason = 'first-seen-private-peer-message';
     } else if (hint && hint.category === 'EXISTING_ACTIVITY') {
       result.classification = 'KNOWN_EXISTING';
-      result.reason = 'message-activity-on-existing-dialog';
-    } else if (existedBefore === true) {
-      result.classification = 'KNOWN_EXISTING';
-      result.reason = 'dialogs-storage-contained-dialog-before-save';
-    } else if (existedBefore === false) {
-      result.reason = 'dialog-was-absent-before-save-but-no-confirmed-trigger';
+      result.reason = 'message-activity-on-known-peer';
     }
 
     return result;
+  }
+
+  function seedKnownPeers(sortedList, state) {
+    if (!sortedList || typeof sortedList.getSortedItems !== 'function') {
+      return;
+    }
+    try {
+      let items = sortedList.getSortedItems();
+      for (let i = 0; i < items.length; i++) {
+        if (items[i] && items[i].id !== undefined) {
+          rememberKnownPeer(items[i].id, 'initial-list:' + state.listId);
+        }
+      }
+      recordMutation('knownPeers.seeded', {
+        listId: state.listId,
+        filterId: state.filterId,
+        count: items.length
+      }, state, 3);
+    } catch (error) {
+      console.warn('[TeleTether] 無法讀取初始清單項目作為已知聊天室快照。', {
+        listId: state.listId,
+        error: error
+      });
+    }
+  }
+
+  function patchPageEvents() {
+    let rootScope = page.rootScope;
+    if (!rootScope || typeof rootScope.dispatchEvent !== 'function' || patchedRootScopes.has(rootScope)) {
+      return false;
+    }
+    let original = rootScope.dispatchEvent;
+    let wrapped = function() {
+      let eventName = arguments[0];
+      let payload = arguments[1];
+      if (eventName === 'history_multiappend') {
+        markMessageSource(payload);
+      } else if (eventName === 'chat_participation' && payload && payload.left === false) {
+        let peerId = toChatPeerId(payload.chatId);
+        if (peerId !== null) {
+          markSourceHint(peerId, 'CONFIRMED_JOIN', 'RootScope.chat_participation:joined', {
+            chatId: String(payload.chatId)
+          });
+        }
+      } else if (eventName === 'chat_participant') {
+        markChannelMembership(payload);
+      } else if (eventName === 'dialogs_multiupdate') {
+        findNewInviteDialog(payload);
+      }
+      return original.apply(this, arguments);
+    };
+    wrapped.__teleTetherObserved = true;
+    addPatch(rootScope, 'dispatchEvent', original, wrapped);
+    patchedRootScopes.add(rootScope);
+    domainHookStatus.rootScopeDispatch = true;
+    return true;
+  }
+
+  function patchPublicManagerMethod(hub, managerName, methodName, createWrapper, statusKey) {
+    if (!hub) {
+      return false;
+    }
+    let currentManager = hub[managerName];
+    if (!currentManager) {
+      return false;
+    }
+    let originalMethod;
+    try {
+      originalMethod = currentManager[methodName];
+    } catch (error) {
+      return false;
+    }
+    if (typeof originalMethod !== 'function') {
+      return false;
+    }
+    let wrappedMethod = createWrapper(originalMethod);
+    let wrappedManager = new Proxy(currentManager, {
+      get: function(target, property, receiver) {
+        if (property === methodName) {
+          return wrappedMethod;
+        }
+        return Reflect.get(target, property, receiver);
+      }
+    });
+    hub[managerName] = wrappedManager;
+    patches.push({target: hub, key: managerName, original: currentManager, wrapped: wrappedManager});
+    domainHookStatus[statusKey] = true;
+    return true;
+  }
+
+  function patchPageManagers() {
+    let hub = page.rootScope && page.rootScope.managers;
+    if (!hub || patchedManagerHubs.has(hub)) {
+      return false;
+    }
+    let patched = false;
+    patched = patchPublicManagerMethod(hub, 'appChatsManager', 'joinChannel', function(original) {
+      return function() {
+        let peerId = toChatPeerId(arguments[0]);
+        let hint = peerId !== null ?
+          markSourceHint(peerId, 'CONFIRMED_JOIN', 'TabManagers.appChatsManager.joinChannel', {chatId: String(arguments[0])}) :
+          null;
+        let result;
+        try {
+          result = original.apply(this, arguments);
+        } catch (error) {
+          clearSourceHint(peerId, hint);
+          throw error;
+        }
+        if (result && typeof result.then === 'function') {
+          return result.then(function(value) {
+            if (value && value._ === 'chatInviteJoinWebView') {
+              clearSourceHint(peerId, hint);
+            }
+            return value;
+          }, function(error) {
+            clearSourceHint(peerId, hint);
+            throw error;
+          });
+        }
+        return result;
+      };
+    }, 'joinChannel') || patched;
+
+    patched = patchPublicManagerMethod(hub, 'appChatsManager', 'addChatUser', function(original) {
+      return function() {
+        let chatId = arguments[0];
+        let userIds = Array.isArray(arguments[1]) ? arguments[1] : [arguments[1]];
+        let myId = page.rootScope && page.rootScope.myId;
+        let isSelfJoin = myId !== undefined && myId !== null && userIds.some(function(userId) {
+          return String(userId) === String(myId);
+        });
+        let peerId = isSelfJoin ? toChatPeerId(chatId) : null;
+        let hint = peerId !== null ?
+          markSourceHint(peerId, 'CONFIRMED_JOIN', 'TabManagers.appChatsManager.addChatUser:self', {chatId: String(chatId)}) :
+          null;
+        let result;
+        try {
+          result = original.apply(this, arguments);
+        } catch (error) {
+          clearSourceHint(peerId, hint);
+          throw error;
+        }
+        if (hint && result && typeof result.then === 'function') {
+          return result.then(function(value) {
+            let missingSelf = Array.isArray(value) && value.some(function(item) {
+              return item && String(item.user_id) === String(myId);
+            });
+            if (missingSelf) {
+              clearSourceHint(peerId, hint);
+            }
+            return value;
+          }, function(error) {
+            clearSourceHint(peerId, hint);
+            throw error;
+          });
+        }
+        return result;
+      };
+    }, 'addSelfToGroup') || patched;
+
+    patched = patchPublicManagerMethod(hub, 'appChatInvitesManager', 'importChatInvite', function(original) {
+      return function() {
+        let intent = {at: Date.now(), matched: false, peerId: null};
+        pendingInviteImports.push(intent);
+        pendingInviteImports = pendingInviteImports.slice(-10);
+        let result;
+        try {
+          result = original.apply(this, arguments);
+        } catch (error) {
+          pendingInviteImports = pendingInviteImports.filter(function(item) { return item !== intent; });
+          throw error;
+        }
+        if (result && typeof result.then === 'function') {
+          return result.then(function(value) {
+            if (typeof value === 'number' || typeof value === 'string') {
+              let peerId = toChatPeerId(value);
+              if (peerId !== null) {
+                markSourceHint(peerId, 'CONFIRMED_JOIN', 'TabManagers.appChatInvitesManager.importChatInvite:success', {
+                  chatId: String(value),
+                  eventMatched: intent.matched
+                });
+              }
+            }
+            pendingInviteImports = pendingInviteImports.filter(function(item) { return item !== intent; });
+            return value;
+          }, function(error) {
+            pendingInviteImports = pendingInviteImports.filter(function(item) { return item !== intent; });
+            throw error;
+          });
+        }
+        pendingInviteImports = pendingInviteImports.filter(function(item) { return item !== intent; });
+        return result;
+      };
+    }, 'importChatInvite') || patched;
+
+    patchedManagerHubs.add(hub);
+    return patched;
   }
 
   function patchMethod(target, key, createWrapper) {
@@ -348,220 +665,6 @@
       return id;
     }
     return chatId;
-  }
-
-  function patchDomainManagers(manager) {
-    let hub = manager && manager.managers;
-    if (!hub && page.rootScope && page.rootScope.managers) {
-      hub = page.rootScope.managers;
-    }
-    if (!hub) {
-      return false;
-    }
-
-    let patched = false;
-    let messages = hub.appMessagesManager;
-    let dialogs = hub.dialogsStorage;
-    let chats = hub.appChatsManager;
-
-    if (messages) {
-      let installedFirstSeenHook = patchMethod(messages, 'handleNewUpdateAfterReload', function(original) {
-        return function() {
-          let peerId = arguments[0];
-          let update = arguments[1];
-          let dialog = dialogs && typeof dialogs.getDialogOnly === 'function' ?
-            dialogs.getDialogOnly(peerId) :
-            (typeof messages.getDialogOnly === 'function' ? messages.getDialogOnly(peerId) : null);
-
-          if (!dialog && update && (update._ === 'updateNewMessage' || update._ === 'updateNewChannelMessage')) {
-            let message = update.message || {};
-            markSourceHint(peerId, 'FIRST_SEEN_MESSAGE', 'AppMessagesManager.handleNewUpdateAfterReload', {
-              updateType: update._,
-              messageId: message.id !== undefined ? message.id : message.mid,
-              outgoing: !!(message.pFlags && message.pFlags.out)
-            });
-          }
-          return original.apply(this, arguments);
-        };
-      });
-      domainHookStatus.firstSeenMessage = installedFirstSeenHook || domainHookStatus.firstSeenMessage;
-      patched = installedFirstSeenHook || patched;
-
-      let installedExistingMessageHook = patchMethod(messages, 'setDialogTopMessage', function(original) {
-        return function() {
-          let message = arguments[0];
-          let dialog = arguments[1] || (message && typeof messages.getDialogOnly === 'function' ?
-            messages.getDialogOnly(message.peerId) : null);
-          if (message && dialog) {
-            markSourceHint(message.peerId || dialog.peerId, 'EXISTING_ACTIVITY', 'AppMessagesManager.setDialogTopMessage', {
-              messageId: message.id !== undefined ? message.id : message.mid
-            });
-          }
-          return original.apply(this, arguments);
-        };
-      });
-      domainHookStatus.existingDialogMessage = installedExistingMessageHook || domainHookStatus.existingDialogMessage;
-      patched = installedExistingMessageHook || patched;
-    }
-
-    if (dialogs) {
-      let installedSaveHook = patchMethod(dialogs, 'saveDialog', function(original) {
-        return function() {
-          let options = arguments[0];
-          let dialog = options && options.dialog;
-          if (!dialog || dialog._ !== 'dialog') {
-            return original.apply(this, arguments);
-          }
-          let peerId = dialog.peerId;
-          if (peerId === undefined && typeof dialogs.getDialogPeerId === 'function') {
-            try {
-              peerId = dialogs.getDialogPeerId(dialog);
-            } catch (error) {}
-          }
-          let existedBefore = false;
-          if (peerId !== undefined && typeof dialogs.getAnyDialog === 'function') {
-            try {
-              existedBefore = !!dialogs.getAnyDialog(peerId);
-            } catch (error) {}
-          }
-          let result = original.apply(this, arguments);
-          if (result !== false && peerId !== undefined) {
-            markDialogSaveMeta(peerId, existedBefore, dialog);
-          }
-          return result;
-        };
-      });
-      domainHookStatus.dialogSaveSnapshot = installedSaveHook || domainHookStatus.dialogSaveSnapshot;
-      patched = installedSaveHook || patched;
-    }
-
-    if (chats) {
-      let installedJoinResultHook = patchMethod(chats, 'processChatInviteJoinResult', function(original) {
-        return function() {
-          let result = arguments[0];
-          let suppliedPeerId = arguments[1];
-          let processed = original.apply(this, arguments);
-          if (processed && processed._ !== 'chatInviteJoinWebView') {
-            if (suppliedPeerId !== undefined && suppliedPeerId !== null) {
-              markSourceHint(suppliedPeerId, 'CONFIRMED_JOIN', 'AppChatsManager.processChatInviteJoinResult', {
-                joinResult: result && result._
-              });
-            } else {
-              let updates = result && result.updates;
-              let resultChats = updates && Array.isArray(updates.chats) ? updates.chats : [];
-              for (let i = 0; i < resultChats.length; i++) {
-                let peerId = toChatPeerId(resultChats[i].id, hub, resultChats[i]);
-                markSourceHint(peerId, 'CONFIRMED_JOIN', 'AppChatsManager.processChatInviteJoinResult', {
-                  joinResult: result && result._,
-                  chatType: resultChats[i]._ 
-                });
-              }
-            }
-          }
-          return processed;
-        };
-      });
-      domainHookStatus.confirmedInviteJoin = installedJoinResultHook || domainHookStatus.confirmedInviteJoin;
-      patched = installedJoinResultHook || patched;
-
-      let installedSelfJoinHook = patchMethod(chats, 'addChatUser', function(original) {
-        return function() {
-          let chatId = arguments[0];
-          let userIds = Array.isArray(arguments[1]) ? arguments[1] : [arguments[1]];
-          let selfId = hub.appUsersManager && typeof hub.appUsersManager.getSelf === 'function' ?
-            hub.appUsersManager.getSelf().id :
-            null;
-          let isSelfJoin = selfId !== null && userIds.some(function(userId) {
-            return String(userId) === String(selfId);
-          });
-          let peerId = isSelfJoin ? toChatPeerId(chatId, hub) : null;
-          let hint = peerId !== null ?
-            markSourceHint(peerId, 'CONFIRMED_JOIN', 'AppChatsManager.addChatUser:self', {chatId: String(chatId)}) :
-            null;
-          let result;
-          try {
-            result = original.apply(this, arguments);
-          } catch (error) {
-            clearSourceHint(peerId, hint);
-            throw error;
-          }
-          if (hint && result && typeof result.then === 'function') {
-            return result.catch(function(error) {
-              clearSourceHint(peerId, hint);
-              throw error;
-            });
-          }
-          return result;
-        };
-      });
-      domainHookStatus.selfGroupJoin = installedSelfJoinHook || domainHookStatus.selfGroupJoin;
-      patched = installedSelfJoinHook || patched;
-
-      let installedRestoreMembershipHook = patchMethod(chats, 'saveApiChat', function(original) {
-        return function() {
-          let chat = arguments[0];
-          if (chat && chat.id !== undefined && chats.getChat && typeof chats.getChat === 'function') {
-            let previous = chats.getChat(chat.id);
-            if (
-              previous &&
-              previous.pFlags &&
-              previous.pFlags.left &&
-              !(chat.pFlags && chat.pFlags.left)
-            ) {
-              let peerId = toChatPeerId(chat.id, hub, chat);
-              markSourceHint(peerId, 'CONFIRMED_JOIN', 'AppChatsManager.saveApiChat:participation-restored', {
-                chatType: chat._
-              });
-            }
-          }
-          return original.apply(this, arguments);
-        };
-      });
-      domainHookStatus.restoredMembership = installedRestoreMembershipHook || domainHookStatus.restoredMembership;
-      patched = installedRestoreMembershipHook || patched;
-    }
-
-    let updates = hub.apiUpdatesManager;
-    if (updates) {
-      let installedMembershipUpdateHook = patchMethod(updates, 'dispatchEvent', function(original) {
-        return function() {
-          let eventName = arguments[0];
-          let update = arguments[1];
-          if (eventName === 'updateChannelParticipant' && update) {
-            let selfId = hub.appUsersManager && typeof hub.appUsersManager.getSelf === 'function' ?
-              hub.appUsersManager.getSelf().id :
-              null;
-            let newParticipant = update.new_participant;
-            let previousParticipant = update.prev_participant;
-            let isInactive = function(participant) {
-              if (!participant || participant._ === 'channelParticipantLeft' || (participant.pFlags && participant.pFlags.left)) {
-                return true;
-              }
-              return participant._ === 'channelParticipantBanned' &&
-                !!(participant.banned_rights && participant.banned_rights.pFlags && participant.banned_rights.pFlags.view_messages);
-            };
-            if (
-              selfId !== null &&
-              String(update.user_id) === String(selfId) &&
-              newParticipant &&
-              !isInactive(newParticipant) &&
-              isInactive(previousParticipant)
-            ) {
-              let peerId = toChatPeerId(update.channel_id, hub);
-              markSourceHint(peerId, 'CONFIRMED_JOIN', 'ApiUpdatesManager.dispatchEvent:updateChannelParticipant', {
-                previousParticipant: previousParticipant && previousParticipant._,
-                newParticipant: newParticipant._
-              });
-            }
-          }
-          return original.apply(this, arguments);
-        };
-      });
-      domainHookStatus.channelMembershipUpdate = installedMembershipUpdateHook || domainHookStatus.channelMembershipUpdate;
-      patched = installedMembershipUpdateHook || patched;
-    }
-
-    return patched;
   }
 
   function observeVirtualMethod(virtualList, key, operation, describe, state) {
@@ -773,6 +876,15 @@
             }
           }
         }
+        if (item.key === 'addDeferredItems' && Array.isArray(arguments[0])) {
+          for (let i = 0; i < arguments[0].length; i++) {
+            if (arguments[0][i] && arguments[0][i].id !== undefined) {
+              rememberKnownPeer(arguments[0][i].id, 'deferred-list:' + state.listId);
+            }
+          }
+        } else if ((item.key === 'addPinned' || item.key === 'ensurePinned') && arguments[0] !== undefined) {
+          rememberKnownPeer(arguments[0], 'pinned-list:' + state.listId);
+        }
         if (item.key === 'clear' || item.key === 'destroy') {
           state.pendingDialogs.clear();
           state.releaseKeys.clear();
@@ -781,7 +893,18 @@
         if (diagnosticsEnabled && freezeEnabled) {
           recordMutation('sortedList.' + item.key, item.describe(arguments), state, 3);
         }
-        return original.apply(this, arguments);
+        let nativeResult = original.apply(this, arguments);
+        if (item.key === 'add' && state.currentAddition && state.currentAddition.key === arguments[0]) {
+          let peerId = state.currentAddition.dialog && state.currentAddition.dialog.peerId;
+          if (nativeResult && typeof nativeResult.then === 'function') {
+            return nativeResult.then(function(value) {
+              rememberKnownPeer(peerId, 'sortedList.add:' + state.listId);
+              return value;
+            });
+          }
+          rememberKnownPeer(peerId, 'sortedList.add:' + state.listId);
+        }
+        return nativeResult;
       };
 
       wrapped.__teleTetherObserved = true;
@@ -895,6 +1018,7 @@
     addPatch(xd, 'updateDialog', originalUpdateDialog, wrappedUpdateDialog);
     listStates.set(xd, state);
     activeListStates.add(state);
+    seedKnownPeers(sortedList, state);
     patchedListCount++;
     console.info('[TeleTether] 已接管清單', {listId: state.listId, filterId: state.filterId});
     return true;
@@ -936,7 +1060,8 @@
       return false;
     }
     let changed = patchManager(manager);
-    patchDomainManagers(manager);
+    patchPageEvents();
+    patchPageManagers();
     return changed || !!appManager;
   }
 
@@ -1092,22 +1217,14 @@
         ageMs: Date.now() - item.at
       };
     });
-    let recentDialogSaveMeta = Array.from(dialogSaveMeta.values()).map(function(item) {
-      return {
-        peerId: item.peerId,
-        existedBefore: item.existedBefore,
-        dialogType: item.dialogType,
-        topMessage: item.topMessage,
-        ageMs: Date.now() - item.at
-      };
-    });
-
     return {
       schemaVersion: 2,
       scriptVersion: VERSION,
       domainHookStatus: Object.assign({}, domainHookStatus),
       activeSourceHints: activeSourceHints,
-      recentDialogSaveMeta: recentDialogSaveMeta,
+      knownPeerCount: knownPeers.size,
+      knownPeerSample: Array.from(knownPeers.keys()).slice(-100),
+      pendingInviteImports: pendingInviteImports.map(function(item) { return {ageMs: Date.now() - item.at, matched: item.matched, peerId: item.peerId}; }),
       startedAt: diagnosticStartedAt,
       endedAt: diagnosticEndedAt,
       generatedAt: new Date().toISOString(),
@@ -1202,6 +1319,8 @@
         }).length;
       }, 0),
       activeSourceHints: sourceHints.size,
+      knownPeers: knownPeers.size,
+      pendingInviteImports: pendingInviteImports.length,
       hookedDomains: Object.keys(domainHookStatus).filter(function(key) {
         return domainHookStatus[key];
       })
@@ -1220,7 +1339,8 @@
     patches.length = 0;
     activeListStates.clear();
     sourceHints.clear();
-    dialogSaveMeta.clear();
+    knownPeers.clear();
+    pendingInviteImports = [];
     console.info('[TeleTether] 已撤銷本次注入的攔截與診斷；重新載入頁面可重新啟用。');
     return getStatus();
   }
