@@ -8,6 +8,8 @@
 // @grant        unsafeWindow
 // @grant        GM_registerMenuCommand
 // @grant        GM_setClipboard
+// @grant        GM_getValue
+// @grant        GM_setValue
 // @downloadURL  https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.8.user.js
 // @updateURL    https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.8.user.js
 // ==/UserScript==
@@ -19,7 +21,7 @@
   let page = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   let freezeEnabled = false;
   let manualFreezeEnabled = false;
-  let autoFreezeOnHoverEnabled = true;
+  let autoFreezeOnHoverEnabled = readAutoFreezePreference();
   let pointerInsideChatList = false;
   let hoverFreezeListenersInstalled = false;
   let hoverFreezeHandlers = null;
@@ -50,6 +52,29 @@
   let MAX_KNOWN_PEERS = 5000;
   let SOURCE_EVIDENCE_TTL = 120000;
   let MAX_SOURCE_EVIDENCE = 500;
+
+  function readAutoFreezePreference() {
+    if (typeof GM_getValue !== 'function') {
+      return true;
+    }
+    try {
+      return GM_getValue('autoFreezeOnHover', true) !== false;
+    } catch (error) {
+      console.warn('[TeleTether] 無法讀取滑鼠自動凍結設定，改用預設開啟。', error);
+      return true;
+    }
+  }
+
+  function persistAutoFreezePreference() {
+    if (typeof GM_setValue !== 'function') {
+      return;
+    }
+    try {
+      GM_setValue('autoFreezeOnHover', autoFreezeOnHoverEnabled);
+    } catch (error) {
+      console.warn('[TeleTether] 無法儲存滑鼠自動凍結設定。', error);
+    }
+  }
 
   function summarizeItems(items) {
     if (!Array.isArray(items)) {
@@ -1220,6 +1245,7 @@
 
   function setAutoFreezeOnHover(enabled) {
     autoFreezeOnHoverEnabled = Boolean(enabled);
+    persistAutoFreezePreference();
     console.info('[TeleTether] 滑鼠停留自動凍結：' + (autoFreezeOnHoverEnabled ? '開啟' : '關閉'));
     return updateFreezeState();
   }
