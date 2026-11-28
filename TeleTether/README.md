@@ -114,9 +114,24 @@ TeleTether.releasePending(peerId);
 
 0.1.6 已完成靜態語法檢查與來源攔截結構核對，尚未在使用者的 Telegram 工作階段驗證真實加入路徑。新加入群組／頻道是否完整填入原本的虛擬清單預留列，仍以實際測試為準。
 
+
+## 試驗版：0.1.7（底部訂閱狀態同步）
+
+`TeleTether-v0.1.7.user.js` 保留 0.1.6 的清單凍結與新增來源辨識，另修正 Telegram Web K 底部聊天控制區在加入廣播頻道後沒有切換按鈕狀態的問題。
+
+- 收到 `chat_participation` 後，延後到目前事件處理完成，再確認目前開啟的聊天室是否就是事件對應的頻道。
+- 僅處理廣播頻道（`channel.pFlags.broadcast`）；依參與狀態與 `chat.canSend('send_messages')`，同步切換底部「訂閱」按鈕與「靜音／取消靜音」按鈕。
+- 顯示通知控制按鈕時，呼叫 Telegram 原本的 `updateChannelMuteButton()` 重新讀取本地通知狀態。
+- 不攔截或重送加入 API，不修改右側群組詳細 UI，也不改變清單凍結、排序或新增來源分類。
+- 診斷新增 `ui.bottomSubscription.refreshed` 與 `ui.bottomSubscription.skipped`，可確認同步有沒有命中，以及未執行的原因。
+
+**建議測試：** 使用尚未訂閱的公開頻道，在排序凍結開啟時從聊天畫面下方按「訂閱」。成功後預期底部按鈕即切換成靜音／取消靜音；再從右側群組資訊加入另一個頻道，確認原本正常的路徑沒有改變。若要收集診斷，請在操作前執行 `TeleTether.diagnostics(true)`，結束後使用 `TeleTether.copyReport()`，檢查 `ui.bottomSubscription.refreshed`。
+
+0.1.7 已完成靜態語法檢查；底部按鈕即時切換仍需在使用者的 Telegram 工作階段實測。
+
 ## 安裝／更新
 
-使用 Tampermonkey 或 Violentmonkey，開啟 [TeleTether-v0.1.6.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.6.user.js) 安裝試驗版，然後重新載入 Telegram Web K。若要回到穩定基礎版，使用 [TeleTether-v0.1.5.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.5.user.js)。請勿同時啟用兩個版本。
+使用 Tampermonkey 或 Violentmonkey，開啟 [TeleTether-v0.1.7.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.7.user.js) 安裝試驗版，然後重新載入 Telegram Web K。若要回到上一版來源辨識功能，使用 [TeleTether-v0.1.6.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.6.user.js)；若要回到穩定凍結基礎版，使用 [TeleTether-v0.1.5.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.5.user.js)。請勿同時啟用多個版本。
 
 ## 操作
 
