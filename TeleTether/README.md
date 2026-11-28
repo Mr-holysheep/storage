@@ -129,22 +129,43 @@ TeleTether.releasePending(peerId);
 
 0.1.7 已完成靜態語法檢查；底部按鈕即時切換仍需在使用者的 Telegram 工作階段實測。
 
+## 試驗版：0.1.8（滑鼠停留自動凍結與選單精簡）
+
+`TeleTether-v0.1.8.user.js` 延續 0.1.7 的清單凍結、來源辨識與底部訂閱狀態同步，新增滑鼠停留自動凍結：
+
+- 滑鼠移入左側真正的聊天清單（`#column-left #chatlist-container ul.chatlist`）時，自動啟用排序凍結。
+- 滑鼠離開聊天清單時，自動解除由滑鼠模式啟用的凍結，並補回凍結期間延後的項目。
+- 自動模式預設開啟；可從使用者腳本選單獨立切換。
+- 手動凍結與滑鼠自動凍結是兩個獨立來源。滑鼠離開不會解除手動凍結；關閉自動模式也不會解除手動凍結。
+- 只監聽滑鼠型 Pointer Event；搜尋結果、右側面板及其他設定頁面不會觸發自動凍結。
+- 使用者腳本選單精簡為「手動切換排序凍結」與「切換滑鼠停留自動凍結」兩項。狀態、診斷、待新增項目及撤銷功能仍保留在 `TeleTether` 主控台 API，不再佔用主選單。
+
+主控台可使用：
+
+```js
+TeleTether.status();
+TeleTether.freeze();                 // 手動凍結
+TeleTether.unfreeze();               // 解除手動凍結
+TeleTether.autoFreezeOnHover(false); // 關閉滑鼠自動凍結
+TeleTether.autoFreezeOnHover(true);  // 開啟滑鼠自動凍結
+```
+
+`TeleTether.status()` 會分別顯示 `manualFreezeEnabled`、`autoFreezeOnHoverEnabled`、`pointerInsideChatList` 與目前生效中的 `freezeEnabled`。
+
+0.1.8 已完成靜態語法檢查與控制流程核對；滑鼠進出清單時的實際互動仍需在 Telegram Web K 工作階段確認。
+
 ## 安裝／更新
 
-使用 Tampermonkey 或 Violentmonkey，開啟 [TeleTether-v0.1.7.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.7.user.js) 安裝試驗版，然後重新載入 Telegram Web K。若要回到上一版來源辨識功能，使用 [TeleTether-v0.1.6.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.6.user.js)；若要回到穩定凍結基礎版，使用 [TeleTether-v0.1.5.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.5.user.js)。請勿同時啟用多個版本。
+使用 Tampermonkey 或 Violentmonkey，開啟 [TeleTether-v0.1.8.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.8.user.js) 安裝最新試驗版，然後重新載入 Telegram Web K。若要回到上一版來源辨識功能，使用 [TeleTether-v0.1.6.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.6.user.js)；若要回到穩定凍結基礎版，使用 [TeleTether-v0.1.5.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.5.user.js)。請勿同時啟用多個版本。
 
 ## 操作
 
-使用者腳本管理器選單提供：
+0.1.8 的使用者腳本管理器選單只保留兩項：
 
-- **切換排序凍結**：開啟／關閉原型功能。
-- **查看狀態**：顯示連線、接管清單數、攔截次數及待新增聊天室數。
-- **開始更新路徑診斷**：開始記錄凍結期間的內部清單操作。
-- **查看診斷摘要**：停止收集並在主控台顯示操作計數與聊天室摘要。
-- **複製完整診斷 JSON**：完整報告直接複製到剪貼簿，可直接貼到 `tmp_log.txt`。
-- **撤銷攔截**：還原本次注入的函式包裝。
+- **手動切換排序凍結**：手動固定開啟／關閉凍結。
+- **切換滑鼠停留自動凍結**：預設開啟；滑鼠進入左側聊天清單時凍結，離開時解除自動凍結。
 
-0.1.6 另外提供 TeleTether.pending() 與 TeleTether.releasePending(peerId)，可列出或單獨放行未知來源的待新增項目。
+狀態、診斷、待新增項目與撤銷功能仍可透過下方的 `TeleTether` 主控台 API 使用。
 
 也可以在 Telegram 頁面的開發者主控台使用：
 
@@ -162,7 +183,7 @@ TeleTether.restore();
 ## 測試方式
 
 1. 更新腳本並重新載入 Telegram Web K。
-2. 啟用「排序凍結」。
+2. 確認滑鼠停留自動凍結已開啟，將滑鼠移入左側聊天清單，或從選單手動凍結。
 3. 在主控台執行 `TeleTether.diagnostics(true)`。
 4. 讓原本會造成聊天項目移動的情況再發生。
 5. 使用腳本管理器選單「複製完整診斷 JSON」，或執行 `TeleTether.copyReport()`。
