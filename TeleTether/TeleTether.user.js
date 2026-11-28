@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TeleTether
 // @namespace    https://github.com/Mr-holysheep/storage
-// @version      0.1.2
+// @version      0.1.3
 // @description  Telegram Web K 聊天清單排序凍結與更新路徑診斷
 // @match        https://web.telegram.org/k/*
 // @run-at       document-idle
@@ -14,7 +14,7 @@
 (function() {
   'use strict';
 
-  let VERSION = '0.1.2';
+  let VERSION = '0.1.3';
   let page = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   let freezeEnabled = false;
   let diagnosticsEnabled = false;
@@ -115,6 +115,25 @@
     };
   }
 
+  function shouldKeepExistingDialogDuringFreeze(xd, dialog) {
+    if (!freezeEnabled || !dialog || typeof dialog !== 'object' || dialog.migratedTo !== undefined) {
+      return false;
+    }
+    if (typeof xd.getDialogKey !== 'function' || typeof xd.testDialogForFilter !== 'function' || typeof xd.sortedList.has !== 'function') {
+      return false;
+    }
+
+    try {
+      let key = xd.getDialogKey(dialog);
+      if (!xd.sortedList.has(key)) {
+        return false;
+      }
+      return xd.testDialogForFilter(dialog) === true;
+    } catch (error) {
+      return false;
+    }
+  }
+
   function patchDialogListMethods(xd, state) {
     let methods = [
       {
@@ -143,10 +162,22 @@
 
       let wrapped = function() {
         let detail = diagnosticsEnabled && freezeEnabled ? item.before(arguments) : null;
-        let result = original.apply(this, arguments);
+        let originalResult = original.apply(this, arguments);
+        let result = originalResult;
+        let freezeKeptExisting = false;
+
+        if (item.key === 'canUpdateDialog' && !result && shouldKeepExistingDialogDuringFreeze(xd, arguments[0])) {
+          result = true;
+          freezeKeptExisting = true;
+        }
+
         if (diagnosticsEnabled && freezeEnabled) {
           if (item.key === 'canUpdateDialog') {
+            detail.originalResult = originalResult;
             detail.result = result;
+            if (freezeKeptExisting) {
+              detail.freezeAction = 'kept-existing-item';
+            }
           } else if (item.key === 'addOrDeleteDialogIfNeeded') {
             detail.result = result;
           }
