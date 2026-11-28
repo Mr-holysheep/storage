@@ -1,0 +1,1212 @@
+// ==UserScript==
+// @name         TeleTether v0.1.6
+// @namespace    https://github.com/Mr-holysheep/storage
+// @version      0.1.6
+// @description  Telegram Web K 聊天清單排序凍結與新增來源辨識
+// @match        https://web.telegram.org/k/*
+// @run-at       document-idle
+// @grant        unsafeWindow
+// @grant        GM_registerMenuCommand
+// @grant        GM_setClipboard
+// @downloadURL  https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.6.user.js
+// @updateURL    https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.6.user.js
+// ==/UserScript==
+
+(function() {
+  'use strict';
+
+  let VERSION = '0.1.6';
+  let page = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+  let freezeEnabled = false;
+  let diagnosticsEnabled = false;
+  let appManager = null;
+  let suppressedSortUpdates = 0;
+  let patchedListCount = 0;
+  let patchedVirtualListCount = 0;
+  let nextListId = 1;
+  let patches = [];
+  let diagnosticEvents = [];
+  let diagnosticCounts = Object.create(null);
+  let diagnosticPeerStats = new Map();
+  let diagnosticSequence = 0;
+  let diagnosticDroppedEvents = 0;
+  let diagnosticStartedAt = null;
+  let diagnosticEndedAt = null;
+  let MAX_DIAGNOSTIC_EVENTS = 1000;
+  let patchedManagers = new WeakSet();
+  let listStates = new WeakMap();
+  let activeListStates = new Set();
+  let sourceHints = new Map();
+  let dialogSaveMeta = new Map();
+  let domainHookStatus = {messages: false, dialogs: false, chats: false, invites: false};
+  let SOURCE_EVIDENCE_TTL = 120000;
+  let MAX_SOURCE_EVIDENCE = 500;
+
+  function summarizeItems(items) {
+    if (!Array.isArray(items)) {
+      return String(items);
+    }
+
+    let result = items.slice(0, 12).map(function(item) {
+      if (!item || typeof item !== 'object') {
+        return String(item);
+      }
+      let id = item.id !== undefined ? String(item.id) : '?';
+      let index = item.index !== undefined ? '@' + item.index : '';
+      return id + index;
+    });
+
+    if (items.length > 12) {
+      result.push('... +' + (items.length - 12));
+    }
+    return result.join(', ');
+  }
+
+  function extractPeerIds(operation, detail) {
+    if (detail && typeof detail === 'object' && detail.peerId !== undefined) {
+      return [String(detail.peerId)];
+    }
+    if (typeof detail !== 'string') {
+      return [];
+    }
+
+    let values = [];
+    if (operation === 'virtualList.addItems' || operation === 'virtualList.addPinnedItems' || operation === 'virtualList.ensurePinnedItems') {
+      values = detail.split(', ');
+    } else {
+      values = [detail];
+    }
+
+    let peerIds = [];
+    for (let i = 0; i < values.length; i++) {
+      let value = values[i].trim().split(' -> ')[0].split('@')[0];
+      if (/^-?\d+$/.test(value) && !peerIds.includes(value)) {
+        peerIds.push(value);
+      }
+    }
+    return peerIds;
+  }
+
+  function updatePeerActivity(event) {
+    let peerIds = extractPeerIds(event.operation, event.detail);
+    for (let i = 0; i < peerIds.length; i++) {
+      let peerId = peerIds[i];
+      let key = String(event.listId) + ':' + String(event.filterId) + ':' + peerId;
+      let item = diagnosticPeerStats.get(key);
+      if (!item) {
+        item = {
+          peerId: peerId,
+          listId: event.listId,
+          filterId: event.filterId,
+          operationCounts: Object.create(null),
+          lastDecision: null,
+          recentEvents: []
+        };
+        diagnosticPeerStats.set(key, item);
+      }
+
+      item.operationCounts[event.operation] = (item.operationCounts[event.operation] || 0) + 1;
+      if (event.operation === 'list.canUpdateDialog' && event.detail && typeof event.detail === 'object') {
+        item.lastDecision = {
+          time: event.time,
+          originalResult: event.detail.originalResult,
+          result: event.detail.result,
+          freezeAction: event.detail.freezeAction,
+          dialogIndex: event.detail.dialogIndex,
+          bottomIndex: event.detail.bottomIndex,
+          hasReachedTheEnd: event.detail.hasReachedTheEnd
+        };
+      }
+
+      if (item.recentEvents.length < 8) {
+        item.recentEvents.push({
+          number: event.number,
+          time: event.time,
+          operation: event.operation,
+          detail: event.detail
+        });
+      } else {
+        item.recentEvents.shift();
+        item.recentEvents.push({
+          number: event.number,
+          time: event.time,
+          operation: event.operation,
+          detail: event.detail
+        });
+      }
+    }
+  }
+
+  function recordMutation(operation, detail, state, stackOffset) {
+    if (!diagnosticsEnabled || !freezeEnabled) {
+      return;
+    }
+
+    let stack = new Error().stack || '';
+    let event = {
+      number: ++diagnosticSequence,
+      time: new Date().toLocaleTimeString(),
+      listId: state ? state.listId : null,
+      filterId: state ? state.filterId : null,
+      operation: operation,
+      detail: detail,
+      stack: stack.split('\n').slice(stackOffset || 2, (stackOffset || 2) + 12).join('\n')
+    };
+
+    diagnosticEvents.push(event);
+    if (diagnosticEvents.length > MAX_DIAGNOSTIC_EVENTS) {
+      diagnosticEvents.shift();
+      diagnosticDroppedEvents++;
+    }
+
+    diagnosticCounts[operation] = (diagnosticCounts[operation] || 0) + 1;
+    updatePeerActivity(event);
+  }
+
+  function addPatch(target, key, original, wrapped) {
+    target[key] = wrapped;
+    patches.push({target: target, key: key, original: original, wrapped: wrapped});
+  }
+
+  function normalizePeerId(peerId) {
+    if (peerId === undefined || peerId === null) {
+      return null;
+    }
+    return String(peerId);
+  }
+
+  function pruneEvidenceMap(map) {
+    let now = Date.now();
+    for (let [key, value] of map) {
+      if (!value || now - value.at > SOURCE_EVIDENCE_TTL) {
+        map.delete(key);
+      }
+    }
+    while (map.size > MAX_SOURCE_EVIDENCE) {
+      map.delete(map.keys().next().value);
+    }
+  }
+
+  function getEvidence(map, peerId) {
+    let key = normalizePeerId(peerId);
+    if (key === null) {
+      return null;
+    }
+    let value = map.get(key);
+    if (!value || Date.now() - value.at > SOURCE_EVIDENCE_TTL) {
+      map.delete(key);
+      return null;
+    }
+    return value;
+  }
+
+  function markSourceHint(peerId, category, sourceEvent, detail) {
+    let key = normalizePeerId(peerId);
+    if (key === null) {
+      return null;
+    }
+
+    let priorities = {
+      CONFIRMED_JOIN: 100,
+      FIRST_SEEN_MESSAGE: 80,
+      EXISTING_ACTIVITY: 50
+    };
+    let priority = priorities[category] || 0;
+    let previous = getEvidence(sourceHints, key);
+    if (previous && previous.priority > priority) {
+      return previous;
+    }
+
+    let hint = {
+      peerId: key,
+      category: category,
+      sourceEvent: sourceEvent,
+      detail: detail || null,
+      at: Date.now(),
+      priority: priority
+    };
+    sourceHints.set(key, hint);
+    pruneEvidenceMap(sourceHints);
+    recordMutation('source.hint', {
+      peerId: key,
+      category: category,
+      sourceEvent: sourceEvent,
+      detail: detail || null
+    }, null, 3);
+    return hint;
+  }
+
+  function clearSourceHint(peerId, expectedHint) {
+    let key = normalizePeerId(peerId);
+    if (key !== null && sourceHints.get(key) === expectedHint) {
+      sourceHints.delete(key);
+    }
+  }
+
+  function markDialogSaveMeta(peerId, existedBefore, dialog) {
+    let key = normalizePeerId(peerId);
+    if (key === null) {
+      return;
+    }
+    dialogSaveMeta.set(key, {
+      peerId: key,
+      existedBefore: existedBefore,
+      dialogType: dialog && dialog._,
+      topMessage: dialog && dialog.top_message,
+      at: Date.now()
+    });
+    pruneEvidenceMap(dialogSaveMeta);
+    recordMutation('dialog.save', {
+      peerId: key,
+      existedBefore: existedBefore,
+      dialogType: dialog && dialog._
+    }, null, 3);
+  }
+
+  function classifyAddition(dialog) {
+    let peerId = dialog && dialog.peerId;
+    let hint = getEvidence(sourceHints, peerId);
+    let saveMeta = getEvidence(dialogSaveMeta, peerId);
+    let existedBefore = saveMeta ? saveMeta.existedBefore : null;
+    let result = {
+      peerId: normalizePeerId(peerId),
+      classification: 'UNKNOWN',
+      action: 'defer',
+      reason: 'no-reliable-source',
+      sourceEvent: hint ? hint.sourceEvent : null,
+      sourceCategory: hint ? hint.category : null,
+      existedBefore: existedBefore,
+      evidenceAgeMs: hint ? Date.now() - hint.at : null
+    };
+
+    if (hint && hint.category === 'CONFIRMED_JOIN') {
+      result.classification = 'CONFIRMED_NEW';
+      result.action = 'allow';
+      result.reason = 'confirmed-join-action';
+    } else if (hint && hint.category === 'FIRST_SEEN_MESSAGE' && existedBefore !== true) {
+      result.classification = 'FIRST_SEEN';
+      result.action = 'allow';
+      result.reason = 'new-message-without-existing-dialog';
+    } else if (hint && hint.category === 'EXISTING_ACTIVITY') {
+      result.classification = 'KNOWN_EXISTING';
+      result.reason = 'message-activity-on-existing-dialog';
+    } else if (existedBefore === true) {
+      result.classification = 'KNOWN_EXISTING';
+      result.reason = 'dialogs-storage-contained-dialog-before-save';
+    } else if (existedBefore === false) {
+      result.reason = 'dialog-was-absent-before-save-but-no-confirmed-trigger';
+    }
+
+    return result;
+  }
+
+  function patchMethod(target, key, createWrapper) {
+    if (!target) {
+      return false;
+    }
+    let original = target[key];
+    if (typeof original !== 'function' || original.__teleTetherObserved) {
+      return false;
+    }
+    let wrapped = createWrapper(original);
+    if (typeof wrapped !== 'function') {
+      return false;
+    }
+    wrapped.__teleTetherObserved = true;
+    addPatch(target, key, original, wrapped);
+    return true;
+  }
+
+  function toChatPeerId(chatId, hub, chat) {
+    let id = chat && chat.id !== undefined ? chat.id : chatId;
+    if (id !== undefined && id !== null && typeof id.toPeerId === 'function') {
+      return id.toPeerId(true);
+    }
+    if (chat && hub && hub.appPeersManager && typeof hub.appPeersManager.getPeerId === 'function') {
+      let peer = chat._ === 'chat' ?
+        {_: 'peerChat', chat_id: id} :
+        {_: 'peerChannel', channel_id: id};
+      try {
+        return hub.appPeersManager.getPeerId(peer);
+      } catch (error) {}
+    }
+    if (id !== undefined && id !== null) {
+      return id;
+    }
+    return chatId;
+  }
+
+  function patchDomainManagers(manager) {
+    let hub = manager && manager.managers;
+    if (!hub && page.rootScope && page.rootScope.managers) {
+      hub = page.rootScope.managers;
+    }
+    if (!hub) {
+      return false;
+    }
+
+    let patched = false;
+    let messages = hub.appMessagesManager;
+    let dialogs = hub.dialogsStorage;
+    let chats = hub.appChatsManager;
+    let invites = hub.appChatInvitesManager;
+
+    if (messages) {
+      domainHookStatus.messages = true;
+
+      patched = patchMethod(messages, 'handleNewUpdateAfterReload', function(original) {
+        return function() {
+          let peerId = arguments[0];
+          let update = arguments[1];
+          let dialog = dialogs && typeof dialogs.getDialogOnly === 'function' ?
+            dialogs.getDialogOnly(peerId) :
+            (typeof messages.getDialogOnly === 'function' ? messages.getDialogOnly(peerId) : null);
+
+          if (!dialog && update && (update._ === 'updateNewMessage' || update._ === 'updateNewChannelMessage')) {
+            let message = update.message || {};
+            markSourceHint(peerId, 'FIRST_SEEN_MESSAGE', 'AppMessagesManager.handleNewUpdateAfterReload', {
+              updateType: update._,
+              messageId: message.id !== undefined ? message.id : message.mid,
+              outgoing: !!(message.pFlags && message.pFlags.out)
+            });
+          }
+          return original.apply(this, arguments);
+        };
+      }) || patched;
+
+      patched = patchMethod(messages, 'setDialogTopMessage', function(original) {
+        return function() {
+          let message = arguments[0];
+          let dialog = arguments[1] || (message && typeof messages.getDialogOnly === 'function' ?
+            messages.getDialogOnly(message.peerId) : null);
+          if (message && dialog) {
+            markSourceHint(message.peerId || dialog.peerId, 'EXISTING_ACTIVITY', 'AppMessagesManager.setDialogTopMessage', {
+              messageId: message.id !== undefined ? message.id : message.mid
+            });
+          }
+          return original.apply(this, arguments);
+        };
+      }) || patched;
+    }
+
+    if (dialogs) {
+      domainHookStatus.dialogs = true;
+      patched = patchMethod(dialogs, 'saveDialog', function(original) {
+        return function() {
+          let options = arguments[0];
+          let dialog = options && options.dialog;
+          if (!dialog || dialog._ !== 'dialog') {
+            return original.apply(this, arguments);
+          }
+          let peerId = dialog.peerId;
+          if (peerId === undefined && typeof dialogs.getDialogPeerId === 'function') {
+            try {
+              peerId = dialogs.getDialogPeerId(dialog);
+            } catch (error) {}
+          }
+          let existedBefore = false;
+          if (peerId !== undefined && typeof dialogs.getAnyDialog === 'function') {
+            try {
+              existedBefore = !!dialogs.getAnyDialog(peerId);
+            } catch (error) {}
+          }
+          let result = original.apply(this, arguments);
+          if (result !== false && peerId !== undefined) {
+            markDialogSaveMeta(peerId, existedBefore, dialog);
+          }
+          return result;
+        };
+      }) || patched;
+    }
+
+    if (chats) {
+      domainHookStatus.chats = true;
+
+      patched = patchMethod(chats, 'processChatInviteJoinResult', function(original) {
+        return function() {
+          let result = arguments[0];
+          let suppliedPeerId = arguments[1];
+          let processed = original.apply(this, arguments);
+          if (processed && processed._ !== 'chatInviteJoinWebView') {
+            if (suppliedPeerId !== undefined && suppliedPeerId !== null) {
+              markSourceHint(suppliedPeerId, 'CONFIRMED_JOIN', 'AppChatsManager.processChatInviteJoinResult', {
+                joinResult: result && result._
+              });
+            } else {
+              let updates = result && result.updates;
+              let resultChats = updates && Array.isArray(updates.chats) ? updates.chats : [];
+              for (let i = 0; i < resultChats.length; i++) {
+                let peerId = toChatPeerId(resultChats[i].id, hub, resultChats[i]);
+                markSourceHint(peerId, 'CONFIRMED_JOIN', 'AppChatsManager.processChatInviteJoinResult', {
+                  joinResult: result && result._,
+                  chatType: resultChats[i]._ 
+                });
+              }
+            }
+          }
+          return processed;
+        };
+      }) || patched;
+
+      patched = patchMethod(chats, 'addChatUser', function(original) {
+        return function() {
+          let chatId = arguments[0];
+          let userIds = Array.isArray(arguments[1]) ? arguments[1] : [arguments[1]];
+          let selfId = hub.appUsersManager && typeof hub.appUsersManager.getSelf === 'function' ?
+            hub.appUsersManager.getSelf().id :
+            null;
+          let isSelfJoin = selfId !== null && userIds.some(function(userId) {
+            return String(userId) === String(selfId);
+          });
+          let peerId = isSelfJoin ? toChatPeerId(chatId, hub) : null;
+          let hint = peerId !== null ?
+            markSourceHint(peerId, 'CONFIRMED_JOIN', 'AppChatsManager.addChatUser:self', {chatId: String(chatId)}) :
+            null;
+          let result;
+          try {
+            result = original.apply(this, arguments);
+          } catch (error) {
+            clearSourceHint(peerId, hint);
+            throw error;
+          }
+          if (hint && result && typeof result.then === 'function') {
+            return result.catch(function(error) {
+              clearSourceHint(peerId, hint);
+              throw error;
+            });
+          }
+          return result;
+        };
+      }) || patched;
+
+      patched = patchMethod(chats, 'saveApiChat', function(original) {
+        return function() {
+          let chat = arguments[0];
+          if (chat && chat.id !== undefined && chats.getChat && typeof chats.getChat === 'function') {
+            let previous = chats.getChat(chat.id);
+            if (
+              previous &&
+              previous.pFlags &&
+              previous.pFlags.left &&
+              !(chat.pFlags && chat.pFlags.left)
+            ) {
+              let peerId = toChatPeerId(chat.id, hub, chat);
+              markSourceHint(peerId, 'CONFIRMED_JOIN', 'AppChatsManager.saveApiChat:participation-restored', {
+                chatType: chat._
+              });
+            }
+          }
+          return original.apply(this, arguments);
+        };
+      }) || patched;
+    }
+
+    if (invites) {
+      domainHookStatus.invites = true;
+    }
+
+    return patched;
+  }
+
+  function observeVirtualMethod(virtualList, key, operation, describe, state) {
+    let original = virtualList[key];
+    if (typeof original !== 'function' || original.__teleTetherObserved) {
+      return;
+    }
+
+    let wrapped = function() {
+      if (diagnosticsEnabled && freezeEnabled) {
+        recordMutation(operation, describe(arguments), state, 3);
+      }
+      return original.apply(this, arguments);
+    };
+
+    wrapped.__teleTetherObserved = true;
+    addPatch(virtualList, key, original, wrapped);
+  }
+
+  function getDialogSnapshot(dialog, xd, state) {
+    if (!dialog || typeof dialog !== 'object') {
+      return String(dialog);
+    }
+
+    let sortedItems = xd.sortedList.getSortedItems();
+    let last = sortedItems[sortedItems.length - 1];
+    let indexKey = xd.indexKey;
+    return {
+      peerId: dialog.peerId,
+      indexKey: indexKey,
+      dialogIndex: indexKey ? dialog[indexKey] : undefined,
+      bottomIndex: last ? last.index : undefined,
+      loadedItemCount: sortedItems.length,
+      hasReachedTheEnd: xd.hasReachedTheEnd,
+      filterId: state.filterId,
+      listId: state.listId
+    };
+  }
+
+  function shouldKeepExistingDialogDuringFreeze(xd, dialog) {
+    if (!freezeEnabled || !dialog || typeof dialog !== 'object' || dialog.migratedTo !== undefined) {
+      return false;
+    }
+    if (typeof xd.getDialogKey !== 'function' || typeof xd.testDialogForFilter !== 'function' || typeof xd.sortedList.has !== 'function') {
+      return false;
+    }
+
+    try {
+      let key = xd.getDialogKey(dialog);
+      if (!xd.sortedList.has(key)) {
+        return false;
+      }
+      return xd.testDialogForFilter(dialog) === true;
+    } catch (error) {
+      return false;
+    }
+  }
+
+  function patchDialogListMethods(xd, state) {
+    let methods = [
+      {
+        key: 'updateDialog',
+        operation: 'list.updateDialog',
+        before: function(args) { return getDialogSnapshot(args[0], xd, state); }
+      },
+      {
+        key: 'addOrDeleteDialogIfNeeded',
+        operation: 'list.addOrDeleteDialogIfNeeded',
+        before: function(args) { return getDialogSnapshot(args[0], xd, state); }
+      },
+      {
+        key: 'canUpdateDialog',
+        operation: 'list.canUpdateDialog',
+        before: function(args) { return getDialogSnapshot(args[0], xd, state); }
+      }
+    ];
+
+    for (let i = 0; i < methods.length; i++) {
+      let item = methods[i];
+      let original = xd[item.key];
+      if (typeof original !== 'function' || original.__teleTetherObserved) {
+        continue;
+      }
+
+      let wrapped = function() {
+        let detail = diagnosticsEnabled && freezeEnabled ? item.before(arguments) : null;
+        let originalResult;
+        let result;
+        let freezeKeptExisting = false;
+        let previousAddition = state.currentAddition;
+
+        if (item.key === 'addOrDeleteDialogIfNeeded' && typeof xd.getDialogKey === 'function') {
+          state.currentAddition = {
+            key: xd.getDialogKey(arguments[0]),
+            dialog: arguments[0]
+          };
+        }
+
+        try {
+          originalResult = original.apply(this, arguments);
+        } finally {
+          state.currentAddition = previousAddition;
+        }
+
+        result = originalResult;
+
+        if (item.key === 'canUpdateDialog' && !result && shouldKeepExistingDialogDuringFreeze(xd, arguments[0])) {
+          result = true;
+          freezeKeptExisting = true;
+        }
+
+        if (diagnosticsEnabled && freezeEnabled) {
+          if (item.key === 'canUpdateDialog') {
+            detail.originalResult = originalResult;
+            detail.result = result;
+            if (freezeKeptExisting) {
+              detail.freezeAction = 'kept-existing-item';
+            }
+          } else if (item.key === 'addOrDeleteDialogIfNeeded') {
+            detail.result = result;
+          }
+          recordMutation(item.operation, detail, state, 3);
+        }
+        return result;
+      };
+
+      wrapped.__teleTetherObserved = true;
+      addPatch(xd, item.key, original, wrapped);
+    }
+  }
+
+  function patchSortedListMethods(sortedList, state) {
+    let methods = [
+      {key: 'add', describe: function(args) { return String(args[0]); }},
+      {key: 'delete', describe: function(args) { return String(args[0]); }},
+      {key: 'addDeferredItems', describe: function(args) { return summarizeItems(args[0]); }},
+      {key: 'reorderItems', describe: function(args) { return summarizeItems(args[0]); }},
+      {key: 'addPinned', describe: function(args) { return String(args[0]); }},
+      {key: 'ensurePinned', describe: function(args) { return String(args[0]); }},
+      {key: 'removePinned', describe: function(args) { return String(args[0]); }},
+      {key: 'clear', describe: function() { return 'clear all items'; }},
+      {key: 'destroy', describe: function() { return 'destroy list'; }}
+    ];
+    for (let i = 0; i < methods.length; i++) {
+      let item = methods[i];
+      let original = sortedList[item.key];
+      if (typeof original !== 'function' || original.__teleTetherObserved) {
+        continue;
+      }
+
+      let wrapped = function() {
+        if (item.key === 'add' && state.currentAddition && state.currentAddition.key === arguments[0]) {
+          let addition = state.currentAddition;
+          let peerId = addition.dialog && addition.dialog.peerId;
+          let classification = classifyAddition(addition.dialog);
+          let manualRelease = state.releaseKeys.has(arguments[0]);
+
+          if (freezeEnabled && manualRelease) {
+            state.releaseKeys.delete(arguments[0]);
+            state.pendingDialogs.delete(arguments[0]);
+            recordMutation('sortedList.add:manual-release', {
+              peerId: normalizePeerId(peerId),
+              classification: classification.classification,
+              reason: 'manual-release'
+            }, state, 3);
+          } else if (freezeEnabled && classification.action === 'defer') {
+            let pending = {
+              dialog: addition.dialog,
+              classification: classification.classification,
+              reason: classification.reason,
+              sourceEvent: classification.sourceEvent,
+              sourceCategory: classification.sourceCategory,
+              existedBefore: classification.existedBefore,
+              queuedAt: Date.now()
+            };
+            state.pendingDialogs.set(arguments[0], pending);
+            recordMutation('sortedList.add:classified', {
+              peerId: normalizePeerId(peerId),
+              classification: classification.classification,
+              action: 'defer',
+              reason: classification.reason,
+              sourceEvent: classification.sourceEvent,
+              sourceCategory: classification.sourceCategory,
+              existedBefore: classification.existedBefore
+            }, state, 3);
+            recordMutation('sortedList.add:deferred', {
+              peerId: normalizePeerId(peerId),
+              classification: classification.classification,
+              reason: classification.reason
+            }, state, 3);
+            return Promise.resolve();
+          } else {
+            state.pendingDialogs.delete(arguments[0]);
+            if (freezeEnabled) {
+              recordMutation('sortedList.add:classified', {
+                peerId: normalizePeerId(peerId),
+                classification: classification.classification,
+                action: 'allow',
+                reason: classification.reason,
+                sourceEvent: classification.sourceEvent,
+                sourceCategory: classification.sourceCategory,
+                existedBefore: classification.existedBefore
+              }, state, 3);
+              recordMutation('sortedList.add:allowed', {
+                peerId: normalizePeerId(peerId),
+                classification: classification.classification,
+                reason: classification.reason
+              }, state, 3);
+            }
+          }
+        }
+        if (item.key === 'clear' || item.key === 'destroy') {
+          state.pendingDialogs.clear();
+          state.releaseKeys.clear();
+          state.currentAddition = null;
+        }
+        if (diagnosticsEnabled && freezeEnabled) {
+          recordMutation('sortedList.' + item.key, item.describe(arguments), state, 3);
+        }
+        return original.apply(this, arguments);
+      };
+
+      wrapped.__teleTetherObserved = true;
+      addPatch(sortedList, item.key, original, wrapped);
+    }
+
+    let originalGetIndex = sortedList.getIndexForKey;
+    if (typeof originalGetIndex === 'function' && !originalGetIndex.__teleTetherObserved) {
+      let wrappedGetIndex = function() {
+        let key = arguments[0];
+        let result = originalGetIndex.apply(this, arguments);
+        if (diagnosticsEnabled && freezeEnabled) {
+          if (result && typeof result.then === 'function') {
+            return result.then(function(index) {
+              recordMutation('sortedList.getIndexForKey:resolved', String(key) + ' -> ' + String(index), state, 3);
+              return index;
+            });
+          }
+          recordMutation('sortedList.getIndexForKey', String(key) + ' -> ' + String(result), state, 3);
+        }
+        return result;
+      };
+
+      wrappedGetIndex.__teleTetherObserved = true;
+      addPatch(sortedList, 'getIndexForKey', originalGetIndex, wrappedGetIndex);
+    }
+  }
+
+  function patchVirtualList(xd, state) {
+    let virtualList = xd.sortedList.virtualList;
+    if (!virtualList || typeof virtualList.updateItem !== 'function') {
+      return false;
+    }
+
+    observeVirtualMethod(virtualList, 'updateItem', 'virtualList.updateItem', function(args) {
+      return String(args[0]) + ' -> index ' + String(args[1]);
+    }, state);
+    observeVirtualMethod(virtualList, 'addItems', 'virtualList.addItems', function(args) {
+      return summarizeItems(args[0]);
+    }, state);
+    observeVirtualMethod(virtualList, 'addPinnedItems', 'virtualList.addPinnedItems', function(args) {
+      return summarizeItems(args[0]);
+    }, state);
+    observeVirtualMethod(virtualList, 'ensurePinnedItems', 'virtualList.ensurePinnedItems', function(args) {
+      return summarizeItems(args[0]);
+    }, state);
+    observeVirtualMethod(virtualList, 'removeItem', 'virtualList.removeItem', function(args) {
+      return String(args[0]);
+    }, state);
+    observeVirtualMethod(virtualList, 'removePinnedItem', 'virtualList.removePinnedItem', function(args) {
+      return String(args[0]);
+    }, state);
+    observeVirtualMethod(virtualList, 'clear', 'virtualList.clear', function() {
+      return 'clear all items';
+    }, state);
+
+    patchedVirtualListCount++;
+    return true;
+  }
+
+  function patchList(xd) {
+    if (!xd || typeof xd.updateDialog !== 'function' || !xd.sortedList || typeof xd.sortedList.update !== 'function') {
+      return false;
+    }
+
+    let existingState = listStates.get(xd);
+    if (existingState) {
+      return true;
+    }
+
+    let sortedList = xd.sortedList;
+    let state = {
+      listId: nextListId++,
+      filterId: xd.filterId === undefined ? null : xd.filterId,
+      insideUpdateDialog: 0,
+      currentAddition: null,
+      pendingDialogs: new Map(),
+      releaseKeys: new Set(),
+      xd: xd
+    };
+
+    patchDialogListMethods(xd, state);
+    patchSortedListMethods(sortedList, state);
+    patchVirtualList(xd, state);
+
+    let originalSortedUpdate = sortedList.update;
+    let wrappedSortedUpdate = function() {
+      if (freezeEnabled && state.insideUpdateDialog > 0) {
+        suppressedSortUpdates++;
+        recordMutation('sortedList.update:suppressed', String(arguments[0]), state, 3);
+        return Promise.resolve();
+      }
+      if (diagnosticsEnabled && freezeEnabled) {
+        recordMutation('sortedList.update:allowed', String(arguments[0]), state, 3);
+      }
+      return originalSortedUpdate.apply(this, arguments);
+    };
+
+    addPatch(sortedList, 'update', originalSortedUpdate, wrappedSortedUpdate);
+
+    let originalUpdateDialog = xd.updateDialog;
+    let wrappedUpdateDialog = function() {
+      state.insideUpdateDialog++;
+      try {
+        return originalUpdateDialog.apply(this, arguments);
+      } finally {
+        state.insideUpdateDialog--;
+      }
+    };
+
+    addPatch(xd, 'updateDialog', originalUpdateDialog, wrappedUpdateDialog);
+    listStates.set(xd, state);
+    activeListStates.add(state);
+    patchedListCount++;
+    console.info('[TeleTether] 已接管清單', {listId: state.listId, filterId: state.filterId});
+    return true;
+  }
+
+  function patchManager(manager) {
+    if (!manager || patchedManagers.has(manager)) {
+      return false;
+    }
+
+    if (typeof manager.l === 'function') {
+      let originalFactory = manager.l;
+      let wrappedFactory = function() {
+        let result = originalFactory.apply(this, arguments);
+        if (result && result.xd) {
+          patchList(result.xd);
+        }
+        return result;
+      };
+
+      addPatch(manager, 'l', originalFactory, wrappedFactory);
+    }
+
+    if (manager.xds) {
+      for (let key in manager.xds) {
+        patchList(manager.xds[key]);
+      }
+    }
+    patchList(manager.xd);
+
+    patchedManagers.add(manager);
+    appManager = manager;
+    return true;
+  }
+
+  function findManager() {
+    let manager = page.appDialogsManager;
+    if (!manager || typeof manager.l !== 'function' || !manager.xds) {
+      return false;
+    }
+    let changed = patchManager(manager);
+    patchDomainManagers(manager);
+    return changed || !!appManager;
+  }
+
+  function flushPendingAdditions() {
+    let replayed = 0;
+    let discarded = 0;
+
+    for (let state of activeListStates) {
+      if (!state.pendingDialogs.size) {
+        continue;
+      }
+
+      let entries = Array.from(state.pendingDialogs.values());
+      state.pendingDialogs.clear();
+
+      for (let i = 0; i < entries.length; i++) {
+        let pending = entries[i];
+        let dialog = pending && pending.dialog;
+        if (!state.xd || typeof state.xd.updateDialog !== 'function' || !dialog) {
+          discarded++;
+          continue;
+        }
+
+        try {
+          state.xd.updateDialog(dialog);
+          replayed++;
+        } catch (error) {
+          console.warn('[TeleTether] 延後項目恢復失敗。', {
+            listId: state.listId,
+            filterId: state.filterId,
+            peerId: dialog && dialog.peerId,
+            classification: pending && pending.classification,
+            error: error
+          });
+        }
+      }
+    }
+
+    if (replayed || discarded) {
+      console.info('[TeleTether] 已解除凍結並處理延後項目。', {replayed: replayed, discarded: discarded});
+    }
+    return {replayed: replayed, discarded: discarded};
+  }
+
+  function setFrozen(enabled) {
+    let wasFrozen = freezeEnabled;
+    freezeEnabled = Boolean(enabled);
+    console.info('[TeleTether]', freezeEnabled ? '已啟用：聊天項目排序凍結' : '已停用：恢復 Telegram 原生排序');
+    if (wasFrozen && !freezeEnabled) {
+      flushPendingAdditions();
+    }
+    return getStatus();
+  }
+
+  function toggleFreeze() {
+    return setFrozen(!freezeEnabled);
+  }
+
+  function listPendingAdditions() {
+    let pending = [];
+    for (let state of activeListStates) {
+      for (let [key, item] of state.pendingDialogs) {
+        pending.push({
+          peerId: item.dialog && item.dialog.peerId !== undefined ? String(item.dialog.peerId) : String(key),
+          listId: state.listId,
+          filterId: state.filterId,
+          classification: item.classification,
+          reason: item.reason,
+          sourceEvent: item.sourceEvent,
+          sourceCategory: item.sourceCategory,
+          existedBefore: item.existedBefore,
+          ageMs: Date.now() - item.queuedAt
+        });
+      }
+    }
+    console.table(pending);
+    return pending;
+  }
+
+  function releasePending(peerId) {
+    let target = normalizePeerId(peerId);
+    if (target === null) {
+      return {peerId: peerId, released: 0, reason: 'peerId-required'};
+    }
+    let released = 0;
+    for (let state of activeListStates) {
+      for (let [key, item] of Array.from(state.pendingDialogs.entries())) {
+        let itemPeerId = normalizePeerId(item.dialog && item.dialog.peerId);
+        if (itemPeerId !== target && String(key) !== target) {
+          continue;
+        }
+        state.pendingDialogs.delete(key);
+        state.releaseKeys.add(key);
+        try {
+          state.xd.updateDialog(item.dialog);
+          released++;
+          recordMutation('pending.manual-release', {
+            peerId: target,
+            classification: item.classification,
+            reason: item.reason
+          }, state, 3);
+        } catch (error) {
+          state.releaseKeys.delete(key);
+          state.pendingDialogs.set(key, item);
+          console.warn('[TeleTether] 手動放行失敗。', {peerId: target, listId: state.listId, error: error});
+        }
+        state.releaseKeys.delete(key);
+      }
+    }
+    let result = {peerId: target, released: released, pendingAdditions: getStatus().pendingAdditions};
+    console.info('[TeleTether] 手動放行待新增項目。', result);
+    return result;
+  }
+
+  function resetDiagnosticData() {
+    diagnosticEvents = [];
+    diagnosticCounts = Object.create(null);
+    diagnosticPeerStats = new Map();
+    diagnosticSequence = 0;
+    diagnosticDroppedEvents = 0;
+    diagnosticStartedAt = new Date().toISOString();
+    diagnosticEndedAt = null;
+  }
+
+  function startDiagnostics() {
+    resetDiagnosticData();
+    diagnosticsEnabled = true;
+    console.info('[TeleTether] 診斷收集已開始。事件上限 1000 筆，會彙整所有記錄到的聊天室 ID。');
+    return getStatus();
+  }
+
+  function buildDiagnosticsReport() {
+    let operationSummary = Object.keys(diagnosticCounts).map(function(operation) {
+      return {operation: operation, count: diagnosticCounts[operation]};
+    });
+    let peerActivity = Array.from(diagnosticPeerStats.values()).map(function(item) {
+      return {
+        peerId: item.peerId,
+        listId: item.listId,
+        filterId: item.filterId,
+        operationCounts: item.operationCounts,
+        lastDecision: item.lastDecision,
+        recentEvents: item.recentEvents
+      };
+    });
+
+    let activeSourceHints = Array.from(sourceHints.values()).map(function(item) {
+      return {
+        peerId: item.peerId,
+        category: item.category,
+        sourceEvent: item.sourceEvent,
+        detail: item.detail,
+        ageMs: Date.now() - item.at
+      };
+    });
+    let recentDialogSaveMeta = Array.from(dialogSaveMeta.values()).map(function(item) {
+      return {
+        peerId: item.peerId,
+        existedBefore: item.existedBefore,
+        dialogType: item.dialogType,
+        topMessage: item.topMessage,
+        ageMs: Date.now() - item.at
+      };
+    });
+
+    return {
+      schemaVersion: 2,
+      scriptVersion: VERSION,
+      domainHookStatus: Object.assign({}, domainHookStatus),
+      activeSourceHints: activeSourceHints,
+      recentDialogSaveMeta: recentDialogSaveMeta,
+      startedAt: diagnosticStartedAt,
+      endedAt: diagnosticEndedAt,
+      generatedAt: new Date().toISOString(),
+      freezeEnabled: freezeEnabled,
+      summary: {
+        totalEvents: diagnosticSequence,
+        retainedEvents: diagnosticEvents.length,
+        droppedEvents: diagnosticDroppedEvents,
+        maxRetainedEvents: MAX_DIAGNOSTIC_EVENTS,
+        operations: operationSummary
+      },
+      peerActivity: peerActivity,
+      events: diagnosticEvents.slice()
+    };
+  }
+
+  function reportDiagnostics() {
+    diagnosticsEnabled = false;
+    diagnosticEndedAt = new Date().toISOString();
+    let report = buildDiagnosticsReport();
+
+    console.group('[TeleTether] 清單更新診斷摘要');
+    console.table(report.summary.operations);
+    console.table(report.peerActivity.map(function(item) {
+      return {
+        peerId: item.peerId,
+        listId: item.listId,
+        filterId: item.filterId,
+        operationCounts: JSON.stringify(item.operationCounts),
+        lastDecision: item.lastDecision ? JSON.stringify(item.lastDecision) : ''
+      };
+    }));
+    console.info('[TeleTether] 完整資料已保留在報告物件；請使用 TeleTether.copyReport() 一鍵複製 JSON。', report.summary);
+    console.groupEnd();
+
+    return report;
+  }
+
+  function copyDiagnosticsReport() {
+    let report = diagnosticsEnabled ? reportDiagnostics() : buildDiagnosticsReport();
+    let payload = JSON.stringify(report, null, 2);
+
+    if (typeof GM_setClipboard === 'function') {
+      try {
+        GM_setClipboard(payload, 'text');
+        console.info('[TeleTether] 診斷 JSON 已送交剪貼簿。直接貼上即可。', {
+          totalEvents: report.summary.totalEvents,
+          retainedEvents: report.summary.retainedEvents,
+          droppedEvents: report.summary.droppedEvents,
+          trackedChats: report.peerActivity.length
+        });
+        return true;
+      } catch (error) {
+        console.error('[TeleTether] 剪貼簿複製失敗。', error);
+      }
+    }
+
+    if (page.navigator && page.navigator.clipboard && typeof page.navigator.clipboard.writeText === 'function') {
+      return page.navigator.clipboard.writeText(payload).then(function() {
+        console.info('[TeleTether] 診斷 JSON 已複製到剪貼簿。');
+        return true;
+      });
+    }
+
+    console.error('[TeleTether] 此使用者腳本管理器未提供剪貼簿 API，請確認 GM_setClipboard 權限。');
+    return false;
+  }
+
+  function clearDiagnostics() {
+    resetDiagnosticData();
+    console.info('[TeleTether] 診斷資料已清空。');
+    return getStatus();
+  }
+
+  function getStatus() {
+    return {
+      version: VERSION,
+      connected: !!appManager,
+      freezeEnabled: freezeEnabled,
+      diagnosticsEnabled: diagnosticsEnabled,
+      patchedLists: patchedListCount,
+      patchedVirtualLists: patchedVirtualListCount,
+      suppressedSortUpdates: suppressedSortUpdates,
+      diagnosticEvents: diagnosticEvents.length,
+      droppedDiagnosticEvents: diagnosticDroppedEvents,
+      pendingAdditions: Array.from(activeListStates).reduce(function(total, state) {
+        return total + state.pendingDialogs.size;
+      }, 0),
+      pendingUnknown: Array.from(activeListStates).reduce(function(total, state) {
+        return total + Array.from(state.pendingDialogs.values()).filter(function(item) {
+          return item.classification === 'UNKNOWN';
+        }).length;
+      }, 0),
+      activeSourceHints: sourceHints.size,
+      hookedDomains: Object.keys(domainHookStatus).filter(function(key) {
+        return domainHookStatus[key];
+      })
+    };
+  }
+
+  function restore() {
+    setFrozen(false);
+    diagnosticsEnabled = false;
+    for (let i = patches.length - 1; i >= 0; i--) {
+      let patch = patches[i];
+      if (patch.target[patch.key] === patch.wrapped) {
+        patch.target[patch.key] = patch.original;
+      }
+    }
+    patches.length = 0;
+    activeListStates.clear();
+    sourceHints.clear();
+    dialogSaveMeta.clear();
+    console.info('[TeleTether] 已撤銷本次注入的攔截與診斷；重新載入頁面可重新啟用。');
+    return getStatus();
+  }
+
+  page.TeleTether = {
+    version: VERSION,
+    freeze: function() { return setFrozen(true); },
+    unfreeze: function() { return setFrozen(false); },
+    toggle: toggleFreeze,
+    status: getStatus,
+    diagnostics: function(enabled) {
+      return enabled ? startDiagnostics() : reportDiagnostics();
+    },
+    report: reportDiagnostics,
+    copyReport: copyDiagnosticsReport,
+    clearDiagnostics: clearDiagnostics,
+    pending: listPendingAdditions,
+    releasePending: releasePending,
+    restore: restore
+  };
+
+  if (typeof GM_registerMenuCommand === 'function') {
+    GM_registerMenuCommand('TeleTether：切換排序凍結', toggleFreeze);
+    GM_registerMenuCommand('TeleTether：查看狀態', function() {
+      console.table(getStatus());
+    });
+    GM_registerMenuCommand('TeleTether：開始更新路徑診斷', startDiagnostics);
+    GM_registerMenuCommand('TeleTether：查看診斷摘要', reportDiagnostics);
+    GM_registerMenuCommand('TeleTether：查看待新增項目', listPendingAdditions);
+    GM_registerMenuCommand('TeleTether：複製完整診斷 JSON', copyDiagnosticsReport);
+    GM_registerMenuCommand('TeleTether：撤銷攔截', restore);
+  }
+
+  if (!findManager()) {
+    let observer = new MutationObserver(function() {
+      if (findManager()) {
+        observer.disconnect();
+        console.info('[TeleTether] 已連接 Telegram Web K。', getStatus());
+      }
+    });
+    observer.observe(document.documentElement, {childList: true, subtree: true});
+  } else {
+    console.info('[TeleTether] 已連接 Telegram Web K。', getStatus());
+  }
+})();
