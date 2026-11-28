@@ -135,7 +135,7 @@ TeleTether.releasePending(peerId);
 
 - 滑鼠移入左側真正的聊天清單（`#column-left #chatlist-container ul.chatlist`）時，自動啟用排序凍結。
 - 滑鼠離開聊天清單時，自動解除由滑鼠模式啟用的凍結，並補回凍結期間延後的項目。
-- 自動模式預設開啟；可從使用者腳本選單獨立切換。
+- 自動模式初次安裝時預設開啟；可從使用者腳本選單獨立切換，設定會保存於使用者腳本管理器，重新載入頁面後沿用。
 - 手動凍結與滑鼠自動凍結是兩個獨立來源。滑鼠離開不會解除手動凍結；關閉自動模式也不會解除手動凍結。
 - 只監聽滑鼠型 Pointer Event；搜尋結果、右側面板及其他設定頁面不會觸發自動凍結。
 - 使用者腳本選單精簡為「手動切換排序凍結」與「切換滑鼠停留自動凍結」兩項。狀態、診斷、待新增項目及撤銷功能仍保留在 `TeleTether` 主控台 API，不再佔用主選單。
@@ -156,7 +156,7 @@ TeleTether.autoFreezeOnHover(true);  // 開啟滑鼠自動凍結
 
 ## 安裝／更新
 
-使用 Tampermonkey 或 Violentmonkey，開啟 [TeleTether-v0.1.8.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.8.user.js) 安裝最新試驗版，然後重新載入 Telegram Web K。若要回到上一版來源辨識功能，使用 [TeleTether-v0.1.6.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.6.user.js)；若要回到穩定凍結基礎版，使用 [TeleTether-v0.1.5.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.5.user.js)。請勿同時啟用多個版本。
+使用 Tampermonkey 或 Violentmonkey，開啟 [TeleTether-v0.1.8.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.8.user.js) 安裝最新試驗版，然後重新載入 Telegram Web K。若要回到上一版，使用 [TeleTether-v0.1.7.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.7.user.js)；若要回到來源辨識版，使用 [TeleTether-v0.1.6.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.6.user.js)；若要回到穩定凍結基礎版，使用 [TeleTether-v0.1.5.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.5.user.js)。請勿同時啟用多個版本。
 
 ## 操作
 
@@ -186,7 +186,7 @@ TeleTether.restore();
 2. 確認滑鼠停留自動凍結已開啟，將滑鼠移入左側聊天清單，或從選單手動凍結。
 3. 在主控台執行 `TeleTether.diagnostics(true)`。
 4. 讓原本會造成聊天項目移動的情況再發生。
-5. 使用腳本管理器選單「複製完整診斷 JSON」，或執行 `TeleTether.copyReport()`。
+5. 執行 `TeleTether.copyReport()`，將完整診斷 JSON 複製到剪貼簿。
 6. 將剪貼簿內容整份貼入 `tmp_log.txt`。複製動作會自動停止診斷收集。
 
 優先觀察：
