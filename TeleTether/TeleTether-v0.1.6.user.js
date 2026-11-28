@@ -39,7 +39,7 @@
   let sourceHints = new Map();
   let knownPeers = new Map();
   let pendingInviteImports = [];
-  let domainHookStatus = {rootScopeDispatch: false, joinChannel: false, addSelfToGroup: false, importChatInvite: false};
+  let domainHookStatus = {rootScopeDispatch: false, rootScopeDispatchSingle: false, joinChannel: false, addSelfToGroup: false, importChatInvite: false};
   let patchedRootScopes = new WeakSet();
   let patchedManagerHubs = new WeakSet();
   let MAX_KNOWN_PEERS = 5000;
@@ -372,7 +372,7 @@
   }
 
   function findNewInviteDialog(dialogMap) {
-    if (!pendingInviteImports.length || !(dialogMap instanceof Map)) {
+    if (!pendingInviteImports.length || !dialogMap || typeof dialogMap.forEach !== 'function' || typeof dialogMap.entries !== 'function') {
       return;
     }
     let intent = pendingInviteImports[pendingInviteImports.length - 1];
@@ -490,11 +490,11 @@
       };
       wrapped.__teleTetherObserved = true;
       addPatch(rootScope, key, original, wrapped);
+      domainHookStatus[key === 'dispatchEventSingle' ? 'rootScopeDispatchSingle' : 'rootScopeDispatch'] = true;
       patched = true;
     }
     if (patched) {
       patchedRootScopes.add(rootScope);
-      domainHookStatus.rootScopeDispatch = true;
     }
     return patched;
   }
