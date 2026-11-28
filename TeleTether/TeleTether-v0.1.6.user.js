@@ -407,7 +407,7 @@
       reason: 'no-reliable-source',
       sourceEvent: hint ? hint.sourceEvent : null,
       sourceCategory: hint ? hint.category : null,
-      knownBefore: known,
+      existedBefore: known,
       evidenceAgeMs: hint ? Date.now() - hint.at : null
     };
 
@@ -454,36 +454,49 @@
     }
   }
 
+  function processPageEvent(eventName, payload) {
+    if (eventName === 'history_multiappend') {
+      markMessageSource(payload);
+    } else if (eventName === 'chat_participation' && payload && payload.left === false) {
+      let peerId = toChatPeerId(payload.chatId);
+      if (peerId !== null) {
+        markSourceHint(peerId, 'CONFIRMED_JOIN', 'RootScope.chat_participation:joined', {
+          chatId: String(payload.chatId)
+        });
+      }
+    } else if (eventName === 'chat_participant') {
+      markChannelMembership(payload);
+    } else if (eventName === 'dialogs_multiupdate') {
+      findNewInviteDialog(payload);
+    }
+  }
+
   function patchPageEvents() {
     let rootScope = page.rootScope;
-    if (!rootScope || typeof rootScope.dispatchEvent !== 'function' || patchedRootScopes.has(rootScope)) {
+    if (!rootScope || patchedRootScopes.has(rootScope)) {
       return false;
     }
-    let original = rootScope.dispatchEvent;
-    let wrapped = function() {
-      let eventName = arguments[0];
-      let payload = arguments[1];
-      if (eventName === 'history_multiappend') {
-        markMessageSource(payload);
-      } else if (eventName === 'chat_participation' && payload && payload.left === false) {
-        let peerId = toChatPeerId(payload.chatId);
-        if (peerId !== null) {
-          markSourceHint(peerId, 'CONFIRMED_JOIN', 'RootScope.chat_participation:joined', {
-            chatId: String(payload.chatId)
-          });
-        }
-      } else if (eventName === 'chat_participant') {
-        markChannelMembership(payload);
-      } else if (eventName === 'dialogs_multiupdate') {
-        findNewInviteDialog(payload);
+    let patched = false;
+    let eventMethods = ['dispatchEvent', 'dispatchEventSingle'];
+    for (let i = 0; i < eventMethods.length; i++) {
+      let key = eventMethods[i];
+      let original = rootScope[key];
+      if (typeof original !== 'function' || original.__teleTetherObserved) {
+        continue;
       }
-      return original.apply(this, arguments);
-    };
-    wrapped.__teleTetherObserved = true;
-    addPatch(rootScope, 'dispatchEvent', original, wrapped);
-    patchedRootScopes.add(rootScope);
-    domainHookStatus.rootScopeDispatch = true;
-    return true;
+      let wrapped = function() {
+        processPageEvent(arguments[0], arguments[1]);
+        return original.apply(this, arguments);
+      };
+      wrapped.__teleTetherObserved = true;
+      addPatch(rootScope, key, original, wrapped);
+      patched = true;
+    }
+    if (patched) {
+      patchedRootScopes.add(rootScope);
+      domainHookStatus.rootScopeDispatch = true;
+    }
+    return patched;
   }
 
   function patchPublicManagerMethod(hub, managerName, methodName, createWrapper, statusKey) {
@@ -643,28 +656,6 @@
     wrapped.__teleTetherObserved = true;
     addPatch(target, key, original, wrapped);
     return true;
-  }
-
-  function toChatPeerId(chatId, hub, chat) {
-    let id = chat && chat.id !== undefined ? chat.id : chatId;
-    if (id !== undefined && id !== null && typeof id.toPeerId === 'function') {
-      return id.toPeerId(true);
-    }
-    if (id !== undefined && id !== null && hub && hub.appPeersManager && typeof hub.appPeersManager.getPeerId === 'function') {
-      let isChannel = chat ?
-        chat._ !== 'chat' :
-        !!(hub.appChatsManager && typeof hub.appChatsManager.isChannel === 'function' && hub.appChatsManager.isChannel(id));
-      let peer = isChannel ?
-        {_: 'peerChannel', channel_id: id} :
-        {_: 'peerChat', chat_id: id};
-      try {
-        return hub.appPeersManager.getPeerId(peer);
-      } catch (error) {}
-    }
-    if (id !== undefined && id !== null) {
-      return id;
-    }
-    return chatId;
   }
 
   function observeVirtualMethod(virtualList, key, operation, describe, state) {
