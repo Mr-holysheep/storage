@@ -1,12 +1,13 @@
 // ==UserScript==
 // @name         TeleTether
 // @namespace    https://github.com/Mr-holysheep/storage
-// @version      0.1.3
-// @description  Telegram Web K 聊天清單排序凍結與更新路徑診斷
+// @version      0.1.4
+// @description  Telegram Web K 聊天清單排序凍結與多聊天室診斷
 // @match        https://web.telegram.org/k/*
 // @run-at       document-idle
 // @grant        unsafeWindow
 // @grant        GM_registerMenuCommand
+// @grant        GM_setClipboard
 // @downloadURL  https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether.user.js
 // @updateURL    https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether.user.js
 // ==/UserScript==
@@ -14,7 +15,7 @@
 (function() {
   'use strict';
 
-  let VERSION = '0.1.3';
+  let VERSION = '0.1.4';
   let page = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   let freezeEnabled = false;
   let diagnosticsEnabled = false;
@@ -26,6 +27,12 @@
   let patches = [];
   let diagnosticEvents = [];
   let diagnosticCounts = Object.create(null);
+  let diagnosticPeerStats = new Map();
+  let diagnosticSequence = 0;
+  let diagnosticDroppedEvents = 0;
+  let diagnosticStartedAt = null;
+  let diagnosticEndedAt = null;
+  let MAX_DIAGNOSTIC_EVENTS = 1000;
   let patchedManagers = new WeakSet();
   let listStates = new WeakMap();
 
@@ -49,6 +56,81 @@
     return result.join(', ');
   }
 
+  function extractPeerIds(operation, detail) {
+    if (detail && typeof detail === 'object' && detail.peerId !== undefined) {
+      return [String(detail.peerId)];
+    }
+    if (typeof detail !== 'string') {
+      return [];
+    }
+
+    let values = [];
+    if (operation === 'virtualList.addItems' || operation === 'virtualList.addPinnedItems' || operation === 'virtualList.ensurePinnedItems') {
+      values = detail.split(', ');
+    } else {
+      values = [detail];
+    }
+
+    let peerIds = [];
+    for (let i = 0; i < values.length; i++) {
+      let value = values[i].trim().split(' -> ')[0].split('@')[0];
+      if (/^-?\d+$/.test(value) && !peerIds.includes(value)) {
+        peerIds.push(value);
+      }
+    }
+    return peerIds;
+  }
+
+  function updatePeerActivity(event) {
+    let peerIds = extractPeerIds(event.operation, event.detail);
+    for (let i = 0; i < peerIds.length; i++) {
+      let peerId = peerIds[i];
+      let key = String(event.listId) + ':' + String(event.filterId) + ':' + peerId;
+      let item = diagnosticPeerStats.get(key);
+      if (!item) {
+        item = {
+          peerId: peerId,
+          listId: event.listId,
+          filterId: event.filterId,
+          operationCounts: Object.create(null),
+          lastDecision: null,
+          recentEvents: []
+        };
+        diagnosticPeerStats.set(key, item);
+      }
+
+      item.operationCounts[event.operation] = (item.operationCounts[event.operation] || 0) + 1;
+      if (event.operation === 'list.canUpdateDialog' && event.detail && typeof event.detail === 'object') {
+        item.lastDecision = {
+          time: event.time,
+          originalResult: event.detail.originalResult,
+          result: event.detail.result,
+          freezeAction: event.detail.freezeAction,
+          dialogIndex: event.detail.dialogIndex,
+          bottomIndex: event.detail.bottomIndex,
+          hasReachedTheEnd: event.detail.hasReachedTheEnd
+        };
+      }
+
+      if (item.recentEvents.length < 8) {
+        item.recentEvents.push({
+          number: event.number,
+          time: event.time,
+          operation: event.operation,
+          detail: event.detail
+        });
+      } else {
+        item.recentEvents.shift();
+        item.recentEvents.push({
+          number: event.number,
+          time: event.time,
+          operation: event.operation,
+          detail: event.detail
+        });
+      }
+    }
+  }
+
   function recordMutation(operation, detail, state, stackOffset) {
     if (!diagnosticsEnabled || !freezeEnabled) {
       return;
@@ -56,7 +138,7 @@
 
     let stack = new Error().stack || '';
     let event = {
-      number: diagnosticEvents.length + 1,
+      number: ++diagnosticSequence,
       time: new Date().toLocaleTimeString(),
       listId: state ? state.listId : null,
       filterId: state ? state.filterId : null,
@@ -66,11 +148,13 @@
     };
 
     diagnosticEvents.push(event);
-    if (diagnosticEvents.length > 200) {
+    if (diagnosticEvents.length > MAX_DIAGNOSTIC_EVENTS) {
       diagnosticEvents.shift();
+      diagnosticDroppedEvents++;
     }
 
     diagnosticCounts[operation] = (diagnosticCounts[operation] || 0) + 1;
+    updatePeerActivity(event);
   }
 
   function addPatch(target, key, original, wrapped) {
@@ -192,23 +276,32 @@
   }
 
   function patchSortedListMethods(sortedList, state) {
-    let methods = ['add', 'delete'];
+    let methods = [
+      {key: 'add', describe: function(args) { return String(args[0]); }},
+      {key: 'delete', describe: function(args) { return String(args[0]); }},
+      {key: 'addDeferredItems', describe: function(args) { return summarizeItems(args[0]); }},
+      {key: 'reorderItems', describe: function(args) { return summarizeItems(args[0]); }},
+      {key: 'addPinned', describe: function(args) { return String(args[0]); }},
+      {key: 'ensurePinned', describe: function(args) { return String(args[0]); }},
+      {key: 'removePinned', describe: function(args) { return String(args[0]); }},
+      {key: 'clear', describe: function() { return 'clear all items'; }}
+    ];
     for (let i = 0; i < methods.length; i++) {
-      let key = methods[i];
-      let original = sortedList[key];
+      let item = methods[i];
+      let original = sortedList[item.key];
       if (typeof original !== 'function' || original.__teleTetherObserved) {
         continue;
       }
 
       let wrapped = function() {
         if (diagnosticsEnabled && freezeEnabled) {
-          recordMutation('sortedList.' + key, summarizeItems([{id: arguments[0]}]), state, 3);
+          recordMutation('sortedList.' + item.key, item.describe(arguments), state, 3);
         }
         return original.apply(this, arguments);
       };
 
       wrapped.__teleTetherObserved = true;
-      addPatch(sortedList, key, original, wrapped);
+      addPatch(sortedList, item.key, original, wrapped);
     }
 
     let originalGetIndex = sortedList.getIndexForKey;
@@ -366,46 +459,111 @@
     return setFrozen(!freezeEnabled);
   }
 
-  function startDiagnostics() {
+  function resetDiagnosticData() {
     diagnosticEvents = [];
     diagnosticCounts = Object.create(null);
+    diagnosticPeerStats = new Map();
+    diagnosticSequence = 0;
+    diagnosticDroppedEvents = 0;
+    diagnosticStartedAt = new Date().toISOString();
+    diagnosticEndedAt = null;
+  }
+
+  function startDiagnostics() {
+    resetDiagnosticData();
     diagnosticsEnabled = true;
-    console.info('[TeleTether] 診斷收集已開始。請在凍結狀態下重現清單移動。');
+    console.info('[TeleTether] 診斷收集已開始。事件上限 1000 筆，會彙整所有記錄到的聊天室 ID。');
     return getStatus();
   }
 
-  function reportDiagnostics() {
-    diagnosticsEnabled = false;
-    let summary = Object.keys(diagnosticCounts).map(function(operation) {
+  function buildDiagnosticsReport() {
+    let operationSummary = Object.keys(diagnosticCounts).map(function(operation) {
       return {operation: operation, count: diagnosticCounts[operation]};
     });
-
-    console.group('[TeleTether] 清單更新診斷報告');
-    console.table(summary);
-    console.table(diagnosticEvents.map(function(event) {
+    let peerActivity = Array.from(diagnosticPeerStats.values()).map(function(item) {
       return {
-        number: event.number,
-        time: event.time,
-        listId: event.listId,
-        filterId: event.filterId,
-        operation: event.operation,
-        detail: typeof event.detail === 'object' ? JSON.stringify(event.detail) : event.detail
+        peerId: item.peerId,
+        listId: item.listId,
+        filterId: item.filterId,
+        operationCounts: item.operationCounts,
+        lastDecision: item.lastDecision,
+        recentEvents: item.recentEvents
       };
-    }));
-    diagnosticEvents.forEach(function(event) {
-      console.log('#' + event.number + ' [' + event.listId + '/' + event.filterId + '] ' + event.operation + ' ' + JSON.stringify(event.detail) + '\n' + event.stack);
     });
-    console.groupEnd();
 
     return {
-      counts: summary,
+      schemaVersion: 1,
+      scriptVersion: VERSION,
+      startedAt: diagnosticStartedAt,
+      endedAt: diagnosticEndedAt,
+      generatedAt: new Date().toISOString(),
+      freezeEnabled: freezeEnabled,
+      summary: {
+        totalEvents: diagnosticSequence,
+        retainedEvents: diagnosticEvents.length,
+        droppedEvents: diagnosticDroppedEvents,
+        maxRetainedEvents: MAX_DIAGNOSTIC_EVENTS,
+        operations: operationSummary
+      },
+      peerActivity: peerActivity,
       events: diagnosticEvents.slice()
     };
   }
 
+  function reportDiagnostics() {
+    diagnosticsEnabled = false;
+    diagnosticEndedAt = new Date().toISOString();
+    let report = buildDiagnosticsReport();
+
+    console.group('[TeleTether] 清單更新診斷摘要');
+    console.table(report.summary.operations);
+    console.table(report.peerActivity.map(function(item) {
+      return {
+        peerId: item.peerId,
+        listId: item.listId,
+        filterId: item.filterId,
+        operationCounts: JSON.stringify(item.operationCounts),
+        lastDecision: item.lastDecision ? JSON.stringify(item.lastDecision) : ''
+      };
+    }));
+    console.info('[TeleTether] 完整資料已保留在報告物件；請使用 TeleTether.copyReport() 一鍵複製 JSON。', report.summary);
+    console.groupEnd();
+
+    return report;
+  }
+
+  function copyDiagnosticsReport() {
+    let report = diagnosticsEnabled ? reportDiagnostics() : buildDiagnosticsReport();
+    let payload = JSON.stringify(report, null, 2);
+
+    if (typeof GM_setClipboard === 'function') {
+      try {
+        GM_setClipboard(payload, 'text');
+        console.info('[TeleTether] 診斷 JSON 已送交剪貼簿。直接貼上即可。', {
+          totalEvents: report.summary.totalEvents,
+          retainedEvents: report.summary.retainedEvents,
+          droppedEvents: report.summary.droppedEvents,
+          trackedChats: report.peerActivity.length
+        });
+        return true;
+      } catch (error) {
+        console.error('[TeleTether] 剪貼簿複製失敗。', error);
+      }
+    }
+
+    if (page.navigator && page.navigator.clipboard && typeof page.navigator.clipboard.writeText === 'function') {
+      return page.navigator.clipboard.writeText(payload).then(function() {
+        console.info('[TeleTether] 診斷 JSON 已複製到剪貼簿。');
+        return true;
+      });
+    }
+
+    console.error('[TeleTether] 此使用者腳本管理器未提供剪貼簿 API，請確認 GM_setClipboard 權限。');
+    return false;
+  }
+
   function clearDiagnostics() {
-    diagnosticEvents = [];
-    diagnosticCounts = Object.create(null);
+    resetDiagnosticData();
     console.info('[TeleTether] 診斷資料已清空。');
     return getStatus();
   }
@@ -419,7 +577,8 @@
       patchedLists: patchedListCount,
       patchedVirtualLists: patchedVirtualListCount,
       suppressedSortUpdates: suppressedSortUpdates,
-      diagnosticEvents: diagnosticEvents.length
+      diagnosticEvents: diagnosticEvents.length,
+      droppedDiagnosticEvents: diagnosticDroppedEvents
     };
   }
 
@@ -447,6 +606,7 @@
       return enabled ? startDiagnostics() : reportDiagnostics();
     },
     report: reportDiagnostics,
+    copyReport: copyDiagnosticsReport,
     clearDiagnostics: clearDiagnostics,
     restore: restore
   };
@@ -457,7 +617,8 @@
       console.table(getStatus());
     });
     GM_registerMenuCommand('TeleTether：開始更新路徑診斷', startDiagnostics);
-    GM_registerMenuCommand('TeleTether：輸出診斷報告', reportDiagnostics);
+    GM_registerMenuCommand('TeleTether：查看診斷摘要', reportDiagnostics);
+    GM_registerMenuCommand('TeleTether：複製完整診斷 JSON', copyDiagnosticsReport);
     GM_registerMenuCommand('TeleTether：撤銷攔截', restore);
   }
 
