@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         TeleTether
 // @namespace    https://github.com/Mr-holysheep/storage
-// @version      0.1.4
-// @description  Telegram Web K 聊天清單排序凍結與多聊天室診斷
+// @version      0.1.5
+// @description  Telegram Web K 聊天清單排序凍結與新增項目延後
 // @match        https://web.telegram.org/k/*
 // @run-at       document-idle
 // @grant        unsafeWindow
@@ -15,7 +15,7 @@
 (function() {
   'use strict';
 
-  let VERSION = '0.1.4';
+  let VERSION = '0.1.5';
   let page = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   let freezeEnabled = false;
   let diagnosticsEnabled = false;
@@ -35,6 +35,7 @@
   let MAX_DIAGNOSTIC_EVENTS = 1000;
   let patchedManagers = new WeakSet();
   let listStates = new WeakMap();
+  let activeListStates = new Set();
 
   function summarizeItems(items) {
     if (!Array.isArray(items)) {
@@ -246,9 +247,25 @@
 
       let wrapped = function() {
         let detail = diagnosticsEnabled && freezeEnabled ? item.before(arguments) : null;
-        let originalResult = original.apply(this, arguments);
-        let result = originalResult;
+        let originalResult;
+        let result;
         let freezeKeptExisting = false;
+        let previousAddition = state.currentAddition;
+
+        if (item.key === 'addOrDeleteDialogIfNeeded' && typeof xd.getDialogKey === 'function') {
+          state.currentAddition = {
+            key: xd.getDialogKey(arguments[0]),
+            dialog: arguments[0]
+          };
+        }
+
+        try {
+          originalResult = original.apply(this, arguments);
+        } finally {
+          state.currentAddition = previousAddition;
+        }
+
+        result = originalResult;
 
         if (item.key === 'canUpdateDialog' && !result && shouldKeepExistingDialogDuringFreeze(xd, arguments[0])) {
           result = true;
@@ -284,7 +301,8 @@
       {key: 'addPinned', describe: function(args) { return String(args[0]); }},
       {key: 'ensurePinned', describe: function(args) { return String(args[0]); }},
       {key: 'removePinned', describe: function(args) { return String(args[0]); }},
-      {key: 'clear', describe: function() { return 'clear all items'; }}
+      {key: 'clear', describe: function() { return 'clear all items'; }},
+      {key: 'destroy', describe: function() { return 'destroy list'; }}
     ];
     for (let i = 0; i < methods.length; i++) {
       let item = methods[i];
@@ -294,6 +312,15 @@
       }
 
       let wrapped = function() {
+        if (item.key === 'add' && freezeEnabled && state.currentAddition && state.currentAddition.key === arguments[0]) {
+          state.pendingDialogs.set(arguments[0], state.currentAddition.dialog);
+          recordMutation('sortedList.add:deferred', item.describe(arguments), state, 3);
+          return Promise.resolve();
+        }
+        if (item.key === 'clear' || item.key === 'destroy') {
+          state.pendingDialogs.clear();
+          state.currentAddition = null;
+        }
         if (diagnosticsEnabled && freezeEnabled) {
           recordMutation('sortedList.' + item.key, item.describe(arguments), state, 3);
         }
@@ -372,7 +399,10 @@
     let state = {
       listId: nextListId++,
       filterId: xd.filterId === undefined ? null : xd.filterId,
-      insideUpdateDialog: 0
+      insideUpdateDialog: 0,
+      currentAddition: null,
+      pendingDialogs: new Map(),
+      xd: xd
     };
 
     patchDialogListMethods(xd, state);
@@ -406,6 +436,7 @@
 
     addPatch(xd, 'updateDialog', originalUpdateDialog, wrappedUpdateDialog);
     listStates.set(xd, state);
+    activeListStates.add(state);
     patchedListCount++;
     console.info('[TeleTether] 已接管清單', {listId: state.listId, filterId: state.filterId});
     return true;
@@ -449,9 +480,52 @@
     return patchManager(manager);
   }
 
+  function flushPendingAdditions() {
+    let replayed = 0;
+    let discarded = 0;
+
+    for (let state of activeListStates) {
+      if (!state.pendingDialogs.size) {
+        continue;
+      }
+
+      let entries = Array.from(state.pendingDialogs.values());
+      state.pendingDialogs.clear();
+
+      for (let i = 0; i < entries.length; i++) {
+        let dialog = entries[i];
+        if (!state.xd || typeof state.xd.updateDialog !== 'function') {
+          discarded++;
+          continue;
+        }
+
+        try {
+          state.xd.updateDialog(dialog);
+          replayed++;
+        } catch (error) {
+          console.warn('[TeleTether] 延後項目恢復失敗。', {
+            listId: state.listId,
+            filterId: state.filterId,
+            peerId: dialog && dialog.peerId,
+            error: error
+          });
+        }
+      }
+    }
+
+    if (replayed || discarded) {
+      console.info('[TeleTether] 已解除凍結並處理延後項目。', {replayed: replayed, discarded: discarded});
+    }
+    return {replayed: replayed, discarded: discarded};
+  }
+
   function setFrozen(enabled) {
+    let wasFrozen = freezeEnabled;
     freezeEnabled = Boolean(enabled);
     console.info('[TeleTether]', freezeEnabled ? '已啟用：聊天項目排序凍結' : '已停用：恢復 Telegram 原生排序');
+    if (wasFrozen && !freezeEnabled) {
+      flushPendingAdditions();
+    }
     return getStatus();
   }
 
@@ -578,7 +652,10 @@
       patchedVirtualLists: patchedVirtualListCount,
       suppressedSortUpdates: suppressedSortUpdates,
       diagnosticEvents: diagnosticEvents.length,
-      droppedDiagnosticEvents: diagnosticDroppedEvents
+      droppedDiagnosticEvents: diagnosticDroppedEvents,
+      pendingAdditions: Array.from(activeListStates).reduce(function(total, state) {
+        return total + state.pendingDialogs.size;
+      }, 0)
     };
   }
 
@@ -592,6 +669,7 @@
       }
     }
     patches.length = 0;
+    activeListStates.clear();
     console.info('[TeleTether] 已撤銷本次注入的攔截與診斷；重新載入頁面可重新啟用。');
     return getStatus();
   }
