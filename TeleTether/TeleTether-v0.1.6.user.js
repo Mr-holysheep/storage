@@ -333,10 +333,13 @@
     if (id !== undefined && id !== null && typeof id.toPeerId === 'function') {
       return id.toPeerId(true);
     }
-    if (chat && hub && hub.appPeersManager && typeof hub.appPeersManager.getPeerId === 'function') {
-      let peer = chat._ === 'chat' ?
-        {_: 'peerChat', chat_id: id} :
-        {_: 'peerChannel', channel_id: id};
+    if (id !== undefined && id !== null && hub && hub.appPeersManager && typeof hub.appPeersManager.getPeerId === 'function') {
+      let isChannel = chat ?
+        chat._ !== 'chat' :
+        !!(hub.appChatsManager && typeof hub.appChatsManager.isChannel === 'function' && hub.appChatsManager.isChannel(id));
+      let peer = isChannel ?
+        {_: 'peerChannel', channel_id: id} :
+        {_: 'peerChat', chat_id: id};
       try {
         return hub.appPeersManager.getPeerId(peer);
       } catch (error) {}
