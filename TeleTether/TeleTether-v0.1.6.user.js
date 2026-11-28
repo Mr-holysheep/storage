@@ -38,7 +38,7 @@
   let activeListStates = new Set();
   let sourceHints = new Map();
   let dialogSaveMeta = new Map();
-  let domainHookStatus = {messages: false, dialogs: false, chats: false, invites: false};
+  let domainHookStatus = {firstSeenMessage: false, existingDialogMessage: false, dialogSaveSnapshot: false, confirmedInviteJoin: false, selfGroupJoin: false, restoredMembership: false, channelMembershipUpdate: false};
   let SOURCE_EVIDENCE_TTL = 120000;
   let MAX_SOURCE_EVIDENCE = 500;
 
@@ -115,6 +115,17 @@
           dialogIndex: event.detail.dialogIndex,
           bottomIndex: event.detail.bottomIndex,
           hasReachedTheEnd: event.detail.hasReachedTheEnd
+        };
+      }
+      if (event.operation === 'sortedList.add:classified' && event.detail && typeof event.detail === 'object') {
+        item.lastDecision = {
+          time: event.time,
+          classification: event.detail.classification,
+          action: event.detail.action,
+          reason: event.detail.reason,
+          sourceEvent: event.detail.sourceEvent,
+          sourceCategory: event.detail.sourceCategory,
+          existedBefore: event.detail.existedBefore
         };
       }
 
@@ -349,12 +360,9 @@
     let messages = hub.appMessagesManager;
     let dialogs = hub.dialogsStorage;
     let chats = hub.appChatsManager;
-    let invites = hub.appChatInvitesManager;
 
     if (messages) {
-      domainHookStatus.messages = true;
-
-      patched = patchMethod(messages, 'handleNewUpdateAfterReload', function(original) {
+      let installedFirstSeenHook = patchMethod(messages, 'handleNewUpdateAfterReload', function(original) {
         return function() {
           let peerId = arguments[0];
           let update = arguments[1];
@@ -372,9 +380,11 @@
           }
           return original.apply(this, arguments);
         };
-      }) || patched;
+      });
+      domainHookStatus.firstSeenMessage = installedFirstSeenHook || domainHookStatus.firstSeenMessage;
+      patched = installedFirstSeenHook || patched;
 
-      patched = patchMethod(messages, 'setDialogTopMessage', function(original) {
+      let installedExistingMessageHook = patchMethod(messages, 'setDialogTopMessage', function(original) {
         return function() {
           let message = arguments[0];
           let dialog = arguments[1] || (message && typeof messages.getDialogOnly === 'function' ?
@@ -386,12 +396,13 @@
           }
           return original.apply(this, arguments);
         };
-      }) || patched;
+      });
+      domainHookStatus.existingDialogMessage = installedExistingMessageHook || domainHookStatus.existingDialogMessage;
+      patched = installedExistingMessageHook || patched;
     }
 
     if (dialogs) {
-      domainHookStatus.dialogs = true;
-      patched = patchMethod(dialogs, 'saveDialog', function(original) {
+      let installedSaveHook = patchMethod(dialogs, 'saveDialog', function(original) {
         return function() {
           let options = arguments[0];
           let dialog = options && options.dialog;
@@ -416,13 +427,13 @@
           }
           return result;
         };
-      }) || patched;
+      });
+      domainHookStatus.dialogSaveSnapshot = installedSaveHook || domainHookStatus.dialogSaveSnapshot;
+      patched = installedSaveHook || patched;
     }
 
     if (chats) {
-      domainHookStatus.chats = true;
-
-      patched = patchMethod(chats, 'processChatInviteJoinResult', function(original) {
+      let installedJoinResultHook = patchMethod(chats, 'processChatInviteJoinResult', function(original) {
         return function() {
           let result = arguments[0];
           let suppliedPeerId = arguments[1];
@@ -446,9 +457,11 @@
           }
           return processed;
         };
-      }) || patched;
+      });
+      domainHookStatus.confirmedInviteJoin = installedJoinResultHook || domainHookStatus.confirmedInviteJoin;
+      patched = installedJoinResultHook || patched;
 
-      patched = patchMethod(chats, 'addChatUser', function(original) {
+      let installedSelfJoinHook = patchMethod(chats, 'addChatUser', function(original) {
         return function() {
           let chatId = arguments[0];
           let userIds = Array.isArray(arguments[1]) ? arguments[1] : [arguments[1]];
@@ -477,9 +490,11 @@
           }
           return result;
         };
-      }) || patched;
+      });
+      domainHookStatus.selfGroupJoin = installedSelfJoinHook || domainHookStatus.selfGroupJoin;
+      patched = installedSelfJoinHook || patched;
 
-      patched = patchMethod(chats, 'saveApiChat', function(original) {
+      let installedRestoreMembershipHook = patchMethod(chats, 'saveApiChat', function(original) {
         return function() {
           let chat = arguments[0];
           if (chat && chat.id !== undefined && chats.getChat && typeof chats.getChat === 'function') {
@@ -498,11 +513,49 @@
           }
           return original.apply(this, arguments);
         };
-      }) || patched;
+      });
+      domainHookStatus.restoredMembership = installedRestoreMembershipHook || domainHookStatus.restoredMembership;
+      patched = installedRestoreMembershipHook || patched;
     }
 
-    if (invites) {
-      domainHookStatus.invites = true;
+    let updates = hub.apiUpdatesManager;
+    if (updates) {
+      let installedMembershipUpdateHook = patchMethod(updates, 'dispatchEvent', function(original) {
+        return function() {
+          let eventName = arguments[0];
+          let update = arguments[1];
+          if (eventName === 'updateChannelParticipant' && update) {
+            let selfId = hub.appUsersManager && typeof hub.appUsersManager.getSelf === 'function' ?
+              hub.appUsersManager.getSelf().id :
+              null;
+            let newParticipant = update.new_participant;
+            let previousParticipant = update.prev_participant;
+            let isInactive = function(participant) {
+              if (!participant || participant._ === 'channelParticipantLeft' || (participant.pFlags && participant.pFlags.left)) {
+                return true;
+              }
+              return participant._ === 'channelParticipantBanned' &&
+                !!(participant.banned_rights && participant.banned_rights.pFlags && participant.banned_rights.pFlags.view_messages);
+            };
+            if (
+              selfId !== null &&
+              String(update.user_id) === String(selfId) &&
+              newParticipant &&
+              !isInactive(newParticipant) &&
+              isInactive(previousParticipant)
+            ) {
+              let peerId = toChatPeerId(update.channel_id, hub);
+              markSourceHint(peerId, 'CONFIRMED_JOIN', 'ApiUpdatesManager.dispatchEvent:updateChannelParticipant', {
+                previousParticipant: previousParticipant && previousParticipant._,
+                newParticipant: newParticipant._
+              });
+            }
+          }
+          return original.apply(this, arguments);
+        };
+      });
+      domainHookStatus.channelMembershipUpdate = installedMembershipUpdateHook || domainHookStatus.channelMembershipUpdate;
+      patched = installedMembershipUpdateHook || patched;
     }
 
     return patched;
