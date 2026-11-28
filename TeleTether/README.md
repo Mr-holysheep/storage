@@ -2,7 +2,7 @@
 
 Telegram Web K 左側聊天清單優化原型。
 
-## 目前版本：0.1.4
+## 目前版本：0.1.5
 
 0.1.1 診斷顯示：清單移動時，Telegram 會經由 `AutonomousDialogListBase.updateDialog()` → `addOrDeleteDialogIfNeeded()` → `deleteDialog()` 移除聊天項目，之後又經由 `SortedDialogList.add()` 重新加入。每次刪除的 `removePinnedItem()` 與 `removeItem()` 是 `SortedDialogList.delete()` 同時檢查置頂／一般集合的正常行為。
 
@@ -32,6 +32,16 @@ Telegram Web K 左側聊天清單優化原型。
 
 0.1.3 不直接攔截 `SortedDialogList.add()`／`delete()`，也不改寫虛擬清單資料；只在上述條件全部成立時，調整 `canUpdateDialog()` 的回傳值。診斷紀錄本身不會阻止其他操作。
 
+0.1.5 針對診斷中仍出現的新增路徑補上凍結：
+
+- 當 Telegram 的 `addOrDeleteDialogIfNeeded()` 正在處理某個聊天室，並因此呼叫 `SortedDialogList.add()` 時，若排序凍結中，TeleTether 會暫緩這次新增，不立刻改變目前清單項目集合。
+- 待新增的聊天室以 peerId 為鍵暫存，同一聊天室重複更新只保留最新的 dialog 參照。
+- 解除排序凍結時，逐一重新呼叫對應清單的原生 `updateDialog()`，由 Telegram 重新檢查資料夾／未讀篩選及排序資格，再補入仍應顯示的項目。
+- 清單執行 `clear()` 或 `destroy()` 時會清掉該清單的待新增項目，避免資料夾切換或清單重建後補回過期項目。
+- `TeleTether.status()` 增加 `pendingAdditions`，可查看目前累積多少待新增聊天室。
+
+此處只攔截由 `addOrDeleteDialogIfNeeded()` 同步引發的單筆新增；初始載入的 `addDeferredItems()`、其他來源的置頂與重排不會被這條規則攔截。凍結期間新進入目前載入範圍的聊天室會延後顯示，解除凍結後才依 Telegram 原生順序出現。
+
 ## 安裝／更新
 
 使用 Tampermonkey 或 Violentmonkey，開啟 [TeleTether.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether.user.js) 安裝或更新，然後重新載入 Telegram Web K。
@@ -41,7 +51,7 @@ Telegram Web K 左側聊天清單優化原型。
 使用者腳本管理器選單提供：
 
 - **切換排序凍結**：開啟／關閉原型功能。
-- **查看狀態**：顯示連線、接管清單數及攔截次數。
+- **查看狀態**：顯示連線、接管清單數、攔截次數及待新增聊天室數。
 - **開始更新路徑診斷**：開始記錄凍結期間的內部清單操作。
 - **查看診斷摘要**：停止收集並在主控台顯示操作計數與聊天室摘要。
 - **複製完整診斷 JSON**：完整報告直接複製到剪貼簿，可直接貼到 `tmp_log.txt`。
@@ -78,9 +88,10 @@ TeleTether.restore();
 - `virtualList.updateItem()`、批次新增、置頂、清單重建等其他改變位置的操作。
 - 凍結期間是否出現 `freezeAction: "kept-existing-item"`，以及原生判斷值 `originalResult` 是否為 `false`。
 - 凍結期間是否不再對既有聊天室呼叫 `sortedList.delete()`，但訊息預覽與未讀數仍正常更新。
+- 凍結期間是否出現 `sortedList.add:deferred`，解除凍結後是否以原生順序補入，且 `pendingAdditions` 歸零。
 - 切換資料夾、未讀篩選，以及聊天室遷移時，原生篩選與移除是否仍正常。
 
-目前尚未在使用者的 Telegram 帳號上實測 0.1.4。診斷資料最多保留 1000 筆事件，並彙整聊天室操作；只在排序凍結與診斷同時啟用時收集。
+目前尚未在使用者的 Telegram 帳號上實測 0.1.5。診斷資料最多保留 1000 筆事件，並彙整聊天室操作；只在排序凍結與診斷同時啟用時收集。
 
 ## Telegram Web K 原始碼參考
 
