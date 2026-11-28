@@ -2,7 +2,7 @@
 
 Telegram Web K 左側聊天清單優化原型。
 
-## 目前版本：0.1.2
+## 目前版本：0.1.3
 
 0.1.1 診斷顯示：清單移動時，Telegram 會經由 `AutonomousDialogListBase.updateDialog()` → `addOrDeleteDialogIfNeeded()` → `deleteDialog()` 移除聊天項目，之後又經由 `SortedDialogList.add()` 重新加入。每次刪除的 `removePinnedItem()` 與 `removeItem()` 是 `SortedDialogList.delete()` 同時檢查置頂／一般集合的正常行為。
 
@@ -13,6 +13,10 @@ Telegram Web K 左側聊天清單優化原型。
 - `canUpdateDialog()` 判斷時的 dialogIndex、目前已載入清單的 bottomIndex、loadedItemCount、hasReachedTheEnd 及判斷結果。
 - `SortedDialogList.add()` / `delete()` 的呼叫端堆疊。
 - `getIndexForKey()` 最終取得的排序索引。
+
+本次 0.1.2 診斷確認：同一清單內有一個聊天室先以小於目前載入清單尾端的索引被移除，隨後又以更新後的索引重新加入。這是「載入範圍判斷」觸發的移除，不是一般的 `sortedList.update()` 排序更新。
+
+0.1.3 在排序凍結期間增加一個窄範圍保護：若聊天室原本已存在於該清單、尚未遷移，且仍符合目前資料夾／未讀篩選，即使它暫時落到已載入範圍之外，也不讓 `canUpdateDialog()` 把它移除。真正不符合篩選或已遷移的聊天室仍照 Telegram 原生邏輯移除。診斷事件會附上 `originalResult` 與 `freezeAction: "kept-existing-item"`，用來確認保護是否真的命中。
 
 本版本不增加新的攔截範圍，診斷紀錄也不會阻止新增／刪除操作。
 
@@ -55,9 +59,11 @@ TeleTether.restore();
 - 同一個 `peerId` 是否在同一個 `listId/filterId` 被移除後重新加入。
 - `canUpdateDialog()` 的 `dialogIndex` 是否小於 `bottomIndex`，以及當時的 `hasReachedTheEnd`。
 - `SortedDialogList.add()` 的呼叫端堆疊，確認重新加入來自哪個更新事件。
-- 同一個 ID 的重複加入是否其實發生於不同資料夾清單。
+- 凍結期間是否出現 `freezeAction: "kept-existing-item"`，以及原生判斷值 `originalResult` 是否為 `false`。
+- 凍結期間是否不再對既有聊天室呼叫 `sortedList.delete()`，但訊息預覽與未讀數仍正常更新。
+- 切換資料夾、未讀篩選，以及聊天室遷移時，原生篩選與移除是否仍正常。
 
-目前尚未在使用者的 Telegram 帳號上實測 0.1.2。診斷資料最多保留 200 筆，且只在排序凍結與診斷同時啟用時收集。
+目前尚未在使用者的 Telegram 帳號上實測 0.1.3。診斷資料最多保留 200 筆，且只在排序凍結與診斷同時啟用時收集。
 
 ## Telegram Web K 原始碼參考
 
