@@ -2,7 +2,9 @@
 
 Telegram Web K 左側聊天清單優化原型。
 
-## 目前版本：0.1.5
+## 基礎版：0.1.5（凍結）
+
+`TeleTether-v0.1.5.user.js` 是目前的基礎版。此版本的功能程式碼不再修改；後續開發與試驗一律另開新版本檔案（例如 `TeleTether-v0.1.6.user.js`），不覆寫本檔。本版的 `@updateURL` 固定指向自身，不會自動追隨後續試驗版本。
 
 0.1.1 診斷顯示：清單移動時，Telegram 會經由 `AutonomousDialogListBase.updateDialog()` → `addOrDeleteDialogIfNeeded()` → `deleteDialog()` 移除聊天項目，之後又經由 `SortedDialogList.add()` 重新加入。每次刪除的 `removePinnedItem()` 與 `removeItem()` 是 `SortedDialogList.delete()` 同時檢查置頂／一般集合的正常行為。
 
@@ -44,7 +46,7 @@ Telegram Web K 左側聊天清單優化原型。
 
 ## 安裝／更新
 
-使用 Tampermonkey 或 Violentmonkey，開啟 [TeleTether.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether.user.js) 安裝或更新，然後重新載入 Telegram Web K。
+使用 Tampermonkey 或 Violentmonkey，開啟 [TeleTether-v0.1.5.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.5.user.js) 安裝或更新，然後重新載入 Telegram Web K。
 
 ## 操作
 
@@ -91,7 +93,7 @@ TeleTether.restore();
 - 凍結期間是否出現 `sortedList.add:deferred`，解除凍結後是否以原生順序補入，且 `pendingAdditions` 歸零。
 - 切換資料夾、未讀篩選，以及聊天室遷移時，原生篩選與移除是否仍正常。
 
-目前尚未在使用者的 Telegram 帳號上實測 0.1.5。診斷資料最多保留 1000 筆事件，並彙整聊天室操作；只在排序凍結與診斷同時啟用時收集。
+截至 2026-11-28，經過一段時間的實際使用觀察，尚未再次遇到原本的聊天清單跳動；但凍結期間新私訊／新群組是否會立即加入，仍待實際情境驗證。診斷資料最多保留 1000 筆事件，並彙整聊天室操作；只在排序凍結與診斷同時啟用時收集。
 
 ## Telegram Web K 原始碼參考
 
