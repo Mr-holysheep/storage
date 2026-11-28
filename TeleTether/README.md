@@ -2,7 +2,7 @@
 
 Telegram Web K 左側聊天清單優化原型。
 
-## 目前版本：0.1.3
+## 目前版本：0.1.4
 
 0.1.1 診斷顯示：清單移動時，Telegram 會經由 `AutonomousDialogListBase.updateDialog()` → `addOrDeleteDialogIfNeeded()` → `deleteDialog()` 移除聊天項目，之後又經由 `SortedDialogList.add()` 重新加入。每次刪除的 `removePinnedItem()` 與 `removeItem()` 是 `SortedDialogList.delete()` 同時檢查置頂／一般集合的正常行為。
 
@@ -18,6 +18,18 @@ Telegram Web K 左側聊天清單優化原型。
 
 0.1.3 在排序凍結期間增加一個窄範圍保護：若聊天室原本已存在於該清單、尚未遷移，且仍符合目前資料夾／未讀篩選，即使它暫時落到已載入範圍之外，也不讓 `canUpdateDialog()` 把它移除。真正不符合篩選或已遷移的聊天室仍照 Telegram 原生邏輯移除。診斷事件會附上 `originalResult` 與 `freezeAction: "kept-existing-item"`，用來確認保護是否真的命中。
 
+
+
+0.1.4 改善診斷輸出與多聊天室追蹤：
+
+- 診斷事件保留上限由 200 提高至 1000 筆，超過時會在報告中標記丟棄筆數。
+- 新增 `peerActivity`，依 `listId/filterId/peerId` 彙整各聊天室觸發過的判斷、新增、刪除、索引更新與虛擬清單操作；每個聊天室另保留最近 8 筆事件摘要。
+- 擴充觀察 `SortedDialogList.addDeferredItems()`、`reorderItems()`、置頂操作與清單清除，避免只檢查單筆新增／刪除路徑。
+- 新增「複製完整診斷 JSON」使用者腳本選單，以及主控台 API `TeleTether.copyReport()`。複製時會自動結束目前診斷，完整 JSON 直接進入剪貼簿，不需要手動選取 Console。
+- 輸出診斷摘要時不再逐筆展開所有堆疊，避免 Console 被大量內容淹沒。
+
+報告中的 `summary.operations` 是整段收集期間的完整計數；`events` 則保留最近最多 1000 筆；`peerActivity` 用來查看收集期間曾經涉及哪些聊天室。這三者用途不同，不能只靠單一事件判定所有視覺移動的原因。
+
 0.1.3 不直接攔截 `SortedDialogList.add()`／`delete()`，也不改寫虛擬清單資料；只在上述條件全部成立時，調整 `canUpdateDialog()` 的回傳值。診斷紀錄本身不會阻止其他操作。
 
 ## 安裝／更新
@@ -31,7 +43,8 @@ Telegram Web K 左側聊天清單優化原型。
 - **切換排序凍結**：開啟／關閉原型功能。
 - **查看狀態**：顯示連線、接管清單數及攔截次數。
 - **開始更新路徑診斷**：開始記錄凍結期間的內部清單操作。
-- **輸出診斷報告**：停止收集並在主控台輸出方法、清單識別、索引判斷值與呼叫堆疊。
+- **查看診斷摘要**：停止收集並在主控台顯示操作計數與聊天室摘要。
+- **複製完整診斷 JSON**：完整報告直接複製到剪貼簿，可直接貼到 `tmp_log.txt`。
 - **撤銷攔截**：還原本次注入的函式包裝。
 
 也可以在 Telegram 頁面的開發者主控台使用：
@@ -43,6 +56,7 @@ TeleTether.status();
 TeleTether.diagnostics(true);
 TeleTether.diagnostics(false);
 TeleTether.report();
+TeleTether.copyReport();
 TeleTether.restore();
 ```
 
@@ -52,18 +66,21 @@ TeleTether.restore();
 2. 啟用「排序凍結」。
 3. 在主控台執行 `TeleTether.diagnostics(true)`。
 4. 讓原本會造成聊天項目移動的情況再發生。
-5. 執行 `TeleTether.diagnostics(false)`，查看報告。
+5. 使用腳本管理器選單「複製完整診斷 JSON」，或執行 `TeleTether.copyReport()`。
+6. 將剪貼簿內容整份貼入 `tmp_log.txt`。複製動作會自動停止診斷收集。
 
 優先觀察：
 
 - 同一個 `peerId` 是否在同一個 `listId/filterId` 被移除後重新加入。
 - `canUpdateDialog()` 的 `dialogIndex` 是否小於 `bottomIndex`，以及當時的 `hasReachedTheEnd`。
+- `peerActivity` 中所有聊天室 ID 與其操作計數，避免只看單一聊天室。
 - `SortedDialogList.add()` 的呼叫端堆疊，確認重新加入來自哪個更新事件。
+- `virtualList.updateItem()`、批次新增、置頂、清單重建等其他改變位置的操作。
 - 凍結期間是否出現 `freezeAction: "kept-existing-item"`，以及原生判斷值 `originalResult` 是否為 `false`。
 - 凍結期間是否不再對既有聊天室呼叫 `sortedList.delete()`，但訊息預覽與未讀數仍正常更新。
 - 切換資料夾、未讀篩選，以及聊天室遷移時，原生篩選與移除是否仍正常。
 
-目前尚未在使用者的 Telegram 帳號上實測 0.1.3。診斷資料最多保留 200 筆，且只在排序凍結與診斷同時啟用時收集。
+目前尚未在使用者的 Telegram 帳號上實測 0.1.4。診斷資料最多保留 1000 筆事件，並彙整聊天室操作；只在排序凍結與診斷同時啟用時收集。
 
 ## Telegram Web K 原始碼參考
 
