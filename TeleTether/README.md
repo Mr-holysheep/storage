@@ -154,18 +154,30 @@ TeleTether.autoFreezeOnHover(true);  // 開啟滑鼠自動凍結
 
 0.1.8 已完成靜態語法檢查與控制流程核對；滑鼠進出清單時的實際互動仍需在 Telegram Web K 工作階段確認。
 
+## 試驗版：0.1.9（選單開關狀態顯示）
+
+`TeleTether-v0.1.9.user.js` 延續 0.1.8 功能，讓使用者腳本管理器中的兩個開關直接顯示目前設定：
+
+- `☑` 表示該開關已啟用，`☐` 表示已關閉。
+- 「手動排序凍結」只反映手動凍結狀態。
+- 「滑鼠停留自動凍結」反映自動模式是否啟用，不會因滑鼠暫時移出清單而取消勾選。
+- 從選單切換、主控台 API 切換，或其他程式路徑改變設定時，都會同步更新選單文字。
+- 使用原選單項目 ID 原位更新標籤，不需刪除重建，因此維持兩項選單的原有順序。
+
+0.1.9 已完成靜態語法檢查與選單更新流程核對；圖示顯示效果以使用者腳本管理器實際介面為準。
+
 ## 安裝／更新
 
-使用 Tampermonkey 或 Violentmonkey，開啟 [TeleTether-v0.1.8.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.8.user.js) 安裝最新試驗版，然後重新載入 Telegram Web K。若要回到上一版，使用 [TeleTether-v0.1.7.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.7.user.js)；若要回到來源辨識版，使用 [TeleTether-v0.1.6.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.6.user.js)；若要回到穩定凍結基礎版，使用 [TeleTether-v0.1.5.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.5.user.js)。請勿同時啟用多個版本。
+使用 Tampermonkey 或 Violentmonkey，開啟 [TeleTether-v0.1.9.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.9.user.js) 安裝最新試驗版，然後重新載入 Telegram Web K。若要回到上一版，使用 [TeleTether-v0.1.7.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.7.user.js)；若要回到來源辨識版，使用 [TeleTether-v0.1.6.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.6.user.js)；若要回到穩定凍結基礎版，使用 [TeleTether-v0.1.5.user.js](https://raw.githubusercontent.com/Mr-holysheep/storage/main/TeleTether/TeleTether-v0.1.5.user.js)。請勿同時啟用多個版本。
 
 ## 操作
 
-0.1.8 的使用者腳本管理器選單只保留兩項：
+0.1.9 的使用者腳本管理器選單只保留兩項，並用核取方塊符號顯示各開關狀態：
 
-- **手動切換排序凍結**：手動固定開啟／關閉凍結。
-- **切換滑鼠停留自動凍結**：預設開啟；滑鼠進入左側聊天清單時凍結，離開時解除自動凍結。
+- **☑／☐ 手動排序凍結**：手動固定開啟／關閉凍結。
+- **☑／☐ 滑鼠停留自動凍結**：預設開啟；滑鼠進入左側聊天清單時凍結，離開時解除自動凍結。
 
-狀態、診斷、待新增項目與撤銷功能仍可透過下方的 `TeleTether` 主控台 API 使用。
+核取方塊會在選單切換或主控台 API 改變設定時同步更新。狀態、診斷、待新增項目與撤銷功能仍可透過下方的 `TeleTether` 主控台 API 使用。
 
 也可以在 Telegram 頁面的開發者主控台使用：
 
