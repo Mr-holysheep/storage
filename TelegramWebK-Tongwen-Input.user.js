@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Telegram Web K - 新同文堂輸入框繁簡轉換
 // @namespace    https://github.com/Mr-holysheep
-// @version      1.1.0
+// @version      1.2.0
 // @downloadURL  https://raw.githubusercontent.com/Mr-holysheep/storage/main/TelegramWebK-Tongwen-Input.user.js
 // @updateURL    https://raw.githubusercontent.com/Mr-holysheep/storage/main/TelegramWebK-Tongwen-Input.user.js
 // @description  在 Telegram Web K 訊息輸入框使用新同文堂官方字典進行繁簡轉換，保留編輯器格式與游標。
@@ -73,46 +73,16 @@
     throw lastError || new Error(`無法載入字典：${filename}`);
   };
 
-  let createDirectionPack = (charDict, phraseDict) => {
-    let words = Object.assign({}, charDict, phraseDict);
-    let single = new Map();
-    let multi = new Map();
-    for (let [word, converted] of Object.entries(words)) {
-      if (word.length < 2) {
-        single.set(word, converted);
-        continue;
-      }
-      let index = word.substring(0, 2);
-      let indexed = multi.get(index);
-      if (!indexed) {
-        indexed = { max: 0, words: new Map() };
-        multi.set(index, indexed);
-      }
-      if (word.length > indexed.max) indexed.max = word.length;
-      indexed.words.set(word, converted);
-    }
-    return { single, multi };
-  };
+  let dictReady = false;
+
+  let createDirectionPack = charDict => new Map(Object.entries(charDict));
 
   let convertText = (pack, text) => {
     if (!text) return text;
     let converted = '';
     for (let pointer = 0; pointer < text.length; pointer++) {
-      let indexed = pack.multi.get(text.substring(pointer, pointer + 2));
-      let found = false;
-      if (indexed) {
-        let size = Math.min(text.length - pointer, indexed.max);
-        for (; size > 1; size--) {
-          let phrase = text.substring(pointer, pointer + size);
-          if (indexed.words.has(phrase)) {
-            converted += indexed.words.get(phrase);
-            pointer += size - 1;
-            found = true;
-            break;
-          }
-        }
-      }
-      if (!found) converted += pack.single.get(text[pointer]) || text[pointer];
+      let char = text[pointer];
+      converted += pack.get(char) || char;
     }
     return converted;
   };
@@ -121,19 +91,36 @@
     if (!dictCache) {
       dictCache = Promise.all([
         fetchDictionary('s2t-char'),
-        fetchDictionary('s2t-phrase'),
-        fetchDictionary('t2s-char'),
-        fetchDictionary('t2s-phrase')
-      ]).then(([s2tChar, s2tPhrase, t2sChar, t2sPhrase]) => ({
-        s2t: createDirectionPack(s2tChar, s2tPhrase),
-        t2s: createDirectionPack(t2sChar, t2sPhrase)
-      })).catch(error => {
+        fetchDictionary('t2s-char')
+      ]).then(([s2tChar, t2sChar]) => {
+        dictReady = true;
+        return {
+          s2t: createDirectionPack(s2tChar),
+          t2s: createDirectionPack(t2sChar)
+        };
+      }).catch(error => {
         dictCache = null;
+        dictReady = false;
         throw error;
       });
     }
     return dictCache;
   };
+
+  let preloadDictionaries = () => {
+    getConverter().then(() => {
+      console.info('[Telegram Tongwen] Character dictionaries preloaded.');
+    }).catch(error => {
+      console.error('[Telegram Tongwen] Dictionary preload failed:', error);
+      showToast('新同文堂字典預先載入失敗，請檢查網路連線。', true, 5000);
+    });
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', preloadDictionaries, { once: true });
+  } else {
+    preloadDictionaries();
+  }
 
   let getActiveEditor = () => {
     let active = document.activeElement;
@@ -168,7 +155,7 @@
     }
     busy = true;
     try {
-      showToast('正在載入新同文堂字典…', false, 10000);
+      if (!dictReady) showToast('新同文堂字典仍在載入…', false, 10000);
       let converter = await getConverter();
       if (!root.isConnected || getActiveEditor() !== root) {
         showToast('輸入焦點已改變，這次沒有轉換。', true);
