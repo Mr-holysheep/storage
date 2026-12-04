@@ -2,6 +2,8 @@
 // @name         Telegram Web K - 新同文堂輸入框繁簡轉換
 // @namespace    https://github.com/Mr-holysheep
 // @version      1.1.0
+// @downloadURL  https://raw.githubusercontent.com/Mr-holysheep/storage/main/TelegramWebK-Tongwen-Input.user.js
+// @updateURL    https://raw.githubusercontent.com/Mr-holysheep/storage/main/TelegramWebK-Tongwen-Input.user.js
 // @description  在 Telegram Web K 訊息輸入框使用新同文堂官方字典進行繁簡轉換，保留編輯器格式與游標。
 // @match        https://web.telegram.org/k/*
 // @run-at       document-idle
