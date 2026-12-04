@@ -105,10 +105,7 @@
     };
 
     let openSettings = () => {
-      if (settingsHost) {
-        settingsHost.remove();
-        settingsHost = null;
-      }
+      if (settingsHost) closeSettings();
       settingsHost = document.createElement('div');
       settingsHost.id = 'twk-shortcut-settings';
       let shadow = settingsHost.attachShadow({ mode: 'open' });
