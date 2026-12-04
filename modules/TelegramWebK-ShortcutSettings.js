@@ -32,6 +32,8 @@
     let recording = false;
     let recordCandidate = null;
     let pendingShortcut = null;
+    let recordKeydown = event => {};
+    let recordKeyup = event => {};
     let runtimeChordArmed = false;
     let runtimeChordCanTrigger = false;
 
@@ -187,7 +189,7 @@
         refreshPending();
       };
 
-      let recordKeydown = event => {
+      recordKeydown = event => {
         event.preventDefault();
         event.stopPropagation();
         event.stopImmediatePropagation();
@@ -212,7 +214,7 @@
         });
       };
 
-      let recordKeyup = event => {
+      recordKeyup = event => {
         event.preventDefault();
         event.stopPropagation();
         event.stopImmediatePropagation();
@@ -245,9 +247,6 @@
       });
     };
 
-    let recordKeydown = event => {};
-    let recordKeyup = event => {};
-
     let handleKeydown = event => {
       if (recording || event.defaultPrevented || event.isComposing || event.repeat) return;
       if (shortcut.modifierOnly) {
@@ -255,6 +254,8 @@
           if (modifiersMatch(event, shortcut) && !event.getModifierState?.('AltGraph')) {
             runtimeChordArmed = true;
             runtimeChordCanTrigger = !!canTrigger();
+          } else if (runtimeChordArmed) {
+            runtimeChordArmed = false;
           }
         } else if (runtimeChordArmed) {
           runtimeChordArmed = false;
