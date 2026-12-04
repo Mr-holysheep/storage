@@ -1,11 +1,15 @@
 // ==UserScript==
 // @name         Telegram Web K - 新同文堂輸入框繁簡轉換
 // @namespace    https://github.com/Mr-holysheep
-// @version      1.0.1
+// @version      1.1.0
 // @description  在 Telegram Web K 訊息輸入框使用新同文堂官方字典進行繁簡轉換，保留編輯器格式與游標。
 // @match        https://web.telegram.org/k/*
 // @run-at       document-idle
-// @grant        none
+// @require      https://raw.githubusercontent.com/Mr-holysheep/storage/main/modules/TelegramWebK-ShortcutSettings.js
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @grant        GM_unregisterMenuCommand
 // ==/UserScript==
 
 (() => {
@@ -154,11 +158,11 @@
   };
 
   let convertEditor = async (direction) => {
-    if (busy) return;
+    if (busy) return false;
     let root = getActiveEditor();
     if (!root) {
       showToast('請先點選 Telegram 訊息輸入框。', true);
-      return;
+      return false;
     }
     busy = true;
     try {
@@ -166,7 +170,7 @@
       let converter = await getConverter();
       if (!root.isConnected || getActiveEditor() !== root) {
         showToast('輸入焦點已改變，這次沒有轉換。', true);
-        return;
+        return false;
       }
       let pack = converter[direction];
       let walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
@@ -181,8 +185,7 @@
         if (result !== original) changed.push({ node, result });
       }
       if (!changed.length) {
-        showToast('輸入框沒有需要轉換的文字。');
-        return;
+        return 'unchanged';
       }
       let selection = window.getSelection();
       let anchor = selection && selection.anchorNode ? getSelectionPoint(selection, 'anchor', root, entries, pack) : null;
@@ -204,29 +207,45 @@
       }) : new Event('input', { bubbles: true });
       inputEvent.chatInputEditorUserInput = true;
       root.dispatchEvent(inputEvent);
-      showToast(direction === 's2t' ? '已轉換為繁體中文' : '已轉換為簡體中文');
       console.info(`[Telegram Tongwen] ${direction}: ${changed.length} text nodes converted.`);
+      return 'converted';
     } catch (error) {
       console.error('[Telegram Tongwen] Conversion failed:', error);
       showToast('轉換失敗，請檢查字典載入或網路連線。', true, 4000);
+      return false;
     } finally {
       busy = false;
     }
   };
 
-  let handleKeydown = (event) => {
-    if (event.defaultPrevented || event.isComposing || event.repeat) return;
-    if (!event.ctrlKey || !event.shiftKey || !event.altKey || event.metaKey) return;
-    let direction = event.code === 'Digit1' || event.code === 'Numpad1' ? 's2t' :
-      event.code === 'Digit2' || event.code === 'Numpad2' ? 't2s' : null;
-    if (!direction) return;
-    if (!getActiveEditor()) return;
-    event.preventDefault();
-    event.stopPropagation();
-    event.stopImmediatePropagation();
-    void convertEditor(direction);
-  };
-
-  window.addEventListener('keydown', handleKeydown, true);
-  console.info('[Telegram Tongwen] Loaded. Ctrl+Shift+Alt+1: 簡轉繁；Ctrl+Shift+Alt+2: 繁轉簡。');
+  let nextTarget = 's';
+  let shortcutManager = globalThis.TWKShortcutManager?.create({
+    getValue: (key, fallback) => GM_getValue(key, fallback),
+    setValue: (key, value) => GM_setValue(key, value),
+    registerMenuCommand: (label, callback) => GM_registerMenuCommand(label, callback),
+    unregisterMenuCommand: id => GM_unregisterMenuCommand(id),
+    canTrigger: () => !!getActiveEditor(),
+    onDefaultChange: target => {
+      nextTarget = target;
+      showToast('預設轉換語系已設為' + (target === 's' ? '簡體' : '繁體'));
+    },
+    onTrigger: async () => {
+      let target = nextTarget;
+      let direction = target === 's' ? 't2s' : 's2t';
+      let result = await convertEditor(direction);
+      if (!result) return;
+      nextTarget = target === 's' ? 't' : 's';
+      let currentLabel = target === 's' ? '簡體' : '繁體';
+      let nextLabel = nextTarget === 's' ? '簡體' : '繁體';
+      showToast((result === 'converted' ? '已轉換為' : '沒有需要轉換的文字，目標切換為') +
+        currentLabel + '；下一次：' + nextLabel);
+    }
+  });
+  if (shortcutManager) {
+    nextTarget = shortcutManager.getDefaultTarget();
+  } else {
+    console.error('[Telegram Tongwen] Shortcut settings module failed to load.');
+    showToast('快捷鍵模組載入失敗，請檢查 @require。', true, 5000);
+  }
+  console.info('[Telegram Tongwen] Loaded. Shortcut and default target can be configured from the Tampermonkey menu.');
 })();
