@@ -43,7 +43,7 @@
       let now = performance.now();
       if (now - lastTriggerAt < cooldown) return;
       lastTriggerAt = now;
-      trigger();
+      onTrigger();
     };
 
     let isModifierCode = code => code === 'ControlLeft' || code === 'ControlRight' ||
