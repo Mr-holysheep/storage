@@ -36,6 +36,15 @@
     let recordKeyup = event => {};
     let runtimeChordArmed = false;
     let runtimeChordCanTrigger = false;
+    let cooldown = Number.isFinite(options.cooldown) ? Math.max(0, options.cooldown) : 75;
+    let lastTriggerAt = -Infinity;
+
+    let trigger = () => {
+      let now = performance.now();
+      if (now - lastTriggerAt < cooldown) return;
+      lastTriggerAt = now;
+      trigger();
+    };
 
     let isModifierCode = code => code === 'ControlLeft' || code === 'ControlRight' ||
       code === 'AltLeft' || code === 'AltRight' || code === 'ShiftLeft' ||
@@ -141,7 +150,7 @@
             </div>
             <div class="target">
               預設轉換語系：<strong id="target"></strong>
-              <div class="hint">每次快捷鍵轉換後，下一次目標會自動在簡體與繁體之間切換。</div>
+              <div class="hint">每次快捷鍵會優先轉換為此語系；若整段文字沒有任何變化，則自動嘗試另一種語系。</div>
               <button id="toggleTarget">切換預設語系</button>
             </div>
             <div class="footer">設定保存在 Tampermonkey 本機儲存區。</div>
@@ -264,7 +273,7 @@
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
-      onTrigger();
+      trigger();
     };
 
     let handleKeyup = event => {
@@ -274,7 +283,7 @@
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
-      onTrigger();
+      trigger();
     };
 
     window.addEventListener('keydown', handleKeydown, true);
