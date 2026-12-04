@@ -1,13 +1,12 @@
 // ==UserScript==
 // @name         Telegram Web K - 新同文堂輸入框繁簡轉換
 // @namespace    https://github.com/Mr-holysheep
-// @version      1.2.0
+// @version      1.3.0
 // @downloadURL  https://raw.githubusercontent.com/Mr-holysheep/storage/main/TelegramWebK-Tongwen-Input.user.js
 // @updateURL    https://raw.githubusercontent.com/Mr-holysheep/storage/main/TelegramWebK-Tongwen-Input.user.js
 // @description  在 Telegram Web K 訊息輸入框使用新同文堂官方字典進行繁簡轉換，保留編輯器格式與游標。
 // @match        https://web.telegram.org/k/*
 // @run-at       document-idle
-// @require      https://raw.githubusercontent.com/Mr-holysheep/storage/main/modules/TelegramWebK-ShortcutSettings.js
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
@@ -17,228 +16,6 @@
 (() => {
   'use strict';
 
-  let dictVersion = '1.0.2';
-  let dictCache = null;
-  let busy = false;
-  let toastElement = null;
-  let toastTimer = 0;
-
-  let showToast = (message, isError = false, duration = 2200) => {
-    if (!document.body) return;
-    if (!toastElement) {
-      toastElement = document.createElement('div');
-      toastElement.id = 'twk-tongwen-toast';
-      Object.assign(toastElement.style, {
-        position: 'fixed',
-        right: '22px',
-        bottom: '22px',
-        zIndex: '2147483647',
-        maxWidth: 'min(420px, calc(100vw - 32px))',
-        padding: '10px 14px',
-        borderRadius: '9px',
-        color: '#fff',
-        background: 'rgba(28, 32, 38, .94)',
-        boxShadow: '0 3px 18px rgba(0, 0, 0, .28)',
-        font: '13px/1.5 system-ui, sans-serif',
-        pointerEvents: 'none',
-        opacity: '0',
-        transition: 'opacity .15s ease'
-      });
-      document.body.append(toastElement);
-    }
-    toastElement.textContent = message;
-    toastElement.style.background = isError ? 'rgba(145, 45, 45, .96)' : 'rgba(28, 32, 38, .94)';
-    toastElement.style.opacity = '1';
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => {
-      if (toastElement) toastElement.style.opacity = '0';
-    }, duration);
-  };
-
-  let fetchDictionary = async (filename) => {
-    let urls = [
-      `https://cdn.jsdelivr.net/npm/tongwen-dict@${dictVersion}/dist/${filename}.min.json`,
-      `https://unpkg.com/tongwen-dict@${dictVersion}/dist/${filename}.min.json`
-    ];
-    let lastError;
-    for (let url of urls) {
-      try {
-        let response = await fetch(url, { cache: 'force-cache', credentials: 'omit' });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        return await response.json();
-      } catch (error) {
-        lastError = error;
-      }
-    }
-    throw lastError || new Error(`無法載入字典：${filename}`);
-  };
-
-  let dictReady = false;
-
-  let createDirectionPack = charDict => new Map(Object.entries(charDict));
-
-  let convertText = (pack, text) => {
-    if (!text) return text;
-    let converted = '';
-    for (let pointer = 0; pointer < text.length; pointer++) {
-      let char = text[pointer];
-      converted += pack.get(char) || char;
-    }
-    return converted;
-  };
-
-  let getConverter = () => {
-    if (!dictCache) {
-      dictCache = Promise.all([
-        fetchDictionary('s2t-char'),
-        fetchDictionary('t2s-char')
-      ]).then(([s2tChar, t2sChar]) => {
-        dictReady = true;
-        return {
-          s2t: createDirectionPack(s2tChar),
-          t2s: createDirectionPack(t2sChar)
-        };
-      }).catch(error => {
-        dictCache = null;
-        dictReady = false;
-        throw error;
-      });
-    }
-    return dictCache;
-  };
-
-  let preloadDictionaries = () => {
-    getConverter().then(() => {
-      console.info('[Telegram Tongwen] Character dictionaries preloaded.');
-    }).catch(error => {
-      console.error('[Telegram Tongwen] Dictionary preload failed:', error);
-      showToast('新同文堂字典預先載入失敗，請檢查網路連線。', true, 5000);
-    });
-  };
-
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', preloadDictionaries, { once: true });
-  } else {
-    preloadDictionaries();
-  }
-
-  let getActiveEditor = () => {
-    let active = document.activeElement;
-    if (!(active instanceof Element)) return null;
-    let editor = active.closest('.input-message-input[contenteditable="true"]');
-    return editor instanceof HTMLElement && editor.isContentEditable ? editor : null;
-  };
-
-  let isEditableTextNode = (node, root) => {
-    if (!node.nodeValue || !node.parentElement) return false;
-    if (node.parentElement.closest('[contenteditable="false"], [data-opaque-rich-block]')) return false;
-    return root.contains(node);
-  };
-
-  let getSelectionPoint = (selection, key, root, entries, pack) => {
-    let node = selection[key + 'Node'];
-    let offset = selection[key + 'Offset'];
-    if (!node || !(node === root || root.contains(node))) return null;
-    if (node.nodeType === Node.TEXT_NODE) {
-      let entry = entries.find(item => item.node === node);
-      if (entry) offset = convertText(pack, entry.original.substring(0, offset)).length;
-    }
-    return { node, offset };
-  };
-
-  let convertEditor = async (direction) => {
-    if (busy) return false;
-    let root = getActiveEditor();
-    if (!root) {
-      showToast('請先點選 Telegram 訊息輸入框。', true);
-      return false;
-    }
-    busy = true;
-    try {
-      if (!dictReady) showToast('新同文堂字典仍在載入…', false, 10000);
-      let converter = await getConverter();
-      if (!root.isConnected || getActiveEditor() !== root) {
-        showToast('輸入焦點已改變，這次沒有轉換。', true);
-        return false;
-      }
-      let pack = converter[direction];
-      let walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-      let entries = [];
-      let changed = [];
-      let node;
-      while ((node = walker.nextNode())) {
-        if (!isEditableTextNode(node, root)) continue;
-        let original = node.nodeValue;
-        let result = convertText(pack, original);
-        entries.push({ node, original });
-        if (result !== original) changed.push({ node, result });
-      }
-      if (!changed.length) {
-        return 'unchanged';
-      }
-      let selection = window.getSelection();
-      let anchor = selection && selection.anchorNode ? getSelectionPoint(selection, 'anchor', root, entries, pack) : null;
-      let focus = selection && selection.focusNode ? getSelectionPoint(selection, 'focus', root, entries, pack) : null;
-      for (let item of changed) item.node.nodeValue = item.result;
-      if (selection && anchor && focus && selection.setBaseAndExtent) {
-        try {
-          selection.setBaseAndExtent(anchor.node, anchor.offset, focus.node, focus.offset);
-        } catch (error) {
-          console.debug('[Telegram Tongwen] Selection restore skipped:', error);
-        }
-      }
-      let InputEventConstructor = root.ownerDocument.defaultView.InputEvent;
-      let inputEvent = InputEventConstructor ? new InputEventConstructor('input', {
-        bubbles: true,
-        cancelable: false,
-        inputType: 'insertReplacementText',
-        data: null
-      }) : new Event('input', { bubbles: true });
-      inputEvent.chatInputEditorUserInput = true;
-      root.dispatchEvent(inputEvent);
-      console.info(`[Telegram Tongwen] ${direction}: ${changed.length} text nodes converted.`);
-      return 'converted';
-    } catch (error) {
-      console.error('[Telegram Tongwen] Conversion failed:', error);
-      showToast('轉換失敗，請檢查字典載入或網路連線。', true, 4000);
-      return false;
-    } finally {
-      busy = false;
-    }
-  };
-
-  let nextTarget = 's';
-  let shortcutManager = globalThis.TWKShortcutManager?.create({
-    getValue: (key, fallback) => GM_getValue(key, fallback),
-    setValue: (key, value) => GM_setValue(key, value),
-    registerMenuCommand: (label, callback) => GM_registerMenuCommand(label, callback),
-    unregisterMenuCommand: id => GM_unregisterMenuCommand(id),
-    canTrigger: () => !!getActiveEditor(),
-    onDefaultChange: target => {
-      nextTarget = target;
-      showToast('預設轉換語系已設為' + (target === 's' ? '簡體' : '繁體'));
-    },
-    onTrigger: async () => {
-      let target = nextTarget;
-      let direction = target === 's' ? 't2s' : 's2t';
-      let result = await convertEditor(direction);
-      if (!result) return;
-      nextTarget = target === 's' ? 't' : 's';
-      let currentLabel = target === 's' ? '簡體' : '繁體';
-      let nextLabel = nextTarget === 's' ? '簡體' : '繁體';
-      showToast((result === 'converted' ? '已轉換為' : '沒有需要轉換的文字，目標切換為') +
-        currentLabel + '；下一次：' + nextLabel);
-    }
-  });
-  if (shortcutManager) {
-    nextTarget = shortcutManager.getDefaultTarget();
-  } else {
-    console.error('[Telegram Tongwen] Shortcut settings module failed to load.');
-    showToast('快捷鍵模組載入失敗，請檢查 @require。', true, 5000);
-  }
-  console.info('[Telegram Tongwen] Loaded. Shortcut and default target can be configured from the Tampermonkey menu.');
-
-  //=======================================================================================================================
   let DEFAULT_SHORTCUT = {
     code: '',
     key: '',
@@ -270,6 +47,15 @@
     let recordKeyup = event => {};
     let runtimeChordArmed = false;
     let runtimeChordCanTrigger = false;
+    let cooldown = Number.isFinite(options.cooldown) ? Math.max(0, options.cooldown) : 75;
+    let lastTriggerAt = -Infinity;
+
+    let trigger = () => {
+      let now = performance.now();
+      if (now - lastTriggerAt < cooldown) return;
+      lastTriggerAt = now;
+      onTrigger();
+    };
 
     let isModifierCode = code => code === 'ControlLeft' || code === 'ControlRight' ||
       code === 'AltLeft' || code === 'AltRight' || code === 'ShiftLeft' ||
@@ -375,7 +161,7 @@
             </div>
             <div class="target">
               預設轉換語系：<strong id="target"></strong>
-              <div class="hint">每次快捷鍵轉換後，下一次目標會自動在簡體與繁體之間切換。</div>
+              <div class="hint">每次快捷鍵會優先轉換為此語系；若整段文字沒有任何變化，則自動嘗試另一種語系。</div>
               <button id="toggleTarget">切換預設語系</button>
             </div>
             <div class="footer">設定保存在 Tampermonkey 本機儲存區。</div>
@@ -498,7 +284,7 @@
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
-      onTrigger();
+      trigger();
     };
 
     let handleKeyup = event => {
@@ -508,7 +294,7 @@
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
-      onTrigger();
+      trigger();
     };
 
     window.addEventListener('keydown', handleKeydown, true);
@@ -533,4 +319,234 @@
   };
 
   globalThis.TWKShortcutManager = { create };
+
+
+
+  let dictVersion = '1.0.2';
+  let dictCache = null;
+  let busy = false;
+  let noticeElement = null;
+  let noticeTimer = 0;
+
+  let showNoChangeNotice = () => {
+    if (!document.body) return;
+    if (!noticeElement) {
+      noticeElement = document.createElement('div');
+      noticeElement.id = 'twk-tongwen-notice';
+      Object.assign(noticeElement.style, {
+        position: 'fixed',
+        right: '22px',
+        bottom: '22px',
+        zIndex: '2147483647',
+        maxWidth: 'min(420px, calc(100vw - 32px))',
+        padding: '10px 14px',
+        borderRadius: '9px',
+        color: '#fff',
+        background: 'rgba(28, 32, 38, .94)',
+        boxShadow: '0 3px 18px rgba(0, 0, 0, .28)',
+        font: '13px/1.5 system-ui, sans-serif',
+        pointerEvents: 'none',
+        opacity: '0',
+        transition: 'opacity .15s ease'
+      });
+      document.body.append(noticeElement);
+    }
+    noticeElement.textContent = '沒有找到可轉換的字元，可能是簡繁共用字或非中文字。';
+    noticeElement.style.opacity = '1';
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => {
+      if (noticeElement) noticeElement.style.opacity = '0';
+    }, 2400);
+  };
+
+  let fetchDictionary = async (filename) => {
+    let urls = [
+      `https://cdn.jsdelivr.net/npm/tongwen-dict@${dictVersion}/dist/${filename}.min.json`,
+      `https://unpkg.com/tongwen-dict@${dictVersion}/dist/${filename}.min.json`
+    ];
+    let lastError;
+    for (let url of urls) {
+      try {
+        let response = await fetch(url, { cache: 'force-cache', credentials: 'omit' });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return await response.json();
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError || new Error(`無法載入字典：${filename}`);
+  };
+
+  let createDirectionPack = charDict => new Map(Object.entries(charDict));
+
+  let convertText = (pack, text) => {
+    if (!text) return text;
+    let converted = '';
+    for (let pointer = 0; pointer < text.length; pointer++) {
+      let char = text[pointer];
+      converted += pack.get(char) || char;
+    }
+    return converted;
+  };
+
+  let getConverter = () => {
+    if (!dictCache) {
+      dictCache = Promise.all([
+        fetchDictionary('s2t-char'),
+        fetchDictionary('t2s-char')
+      ]).then(([s2tChar, t2sChar]) => {
+        return {
+          s2t: createDirectionPack(s2tChar),
+          t2s: createDirectionPack(t2sChar)
+        };
+      }).catch(error => {
+        dictCache = null;
+        throw error;
+      });
+    }
+    return dictCache;
+  };
+
+  let preloadDictionaries = () => {
+    getConverter().then(() => {
+      console.info('[Telegram Tongwen] Character dictionaries preloaded.');
+    }).catch(error => {
+      console.error('[Telegram Tongwen] Dictionary preload failed:', error);
+      console.error('[Telegram Tongwen] Dictionary preload failed. Check the network connection.');
+    });
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', preloadDictionaries, { once: true });
+  } else {
+    preloadDictionaries();
+  }
+
+  let getActiveEditor = () => {
+    let active = document.activeElement;
+    if (!(active instanceof Element)) return null;
+    let editor = active.closest('.input-message-input[contenteditable="true"]');
+    return editor instanceof HTMLElement && editor.isContentEditable ? editor : null;
+  };
+
+  let isEditableTextNode = (node, root) => {
+    if (!node.nodeValue || !node.parentElement) return false;
+    if (node.parentElement.closest('[contenteditable="false"], [data-opaque-rich-block]')) return false;
+    return root.contains(node);
+  };
+
+  let getSelectionPoint = (selection, key, root, entries, pack) => {
+    let node = selection[key + 'Node'];
+    let offset = selection[key + 'Offset'];
+    if (!node || !(node === root || root.contains(node))) return null;
+    if (node.nodeType === Node.TEXT_NODE) {
+      let entry = entries.find(item => item.node === node);
+      if (entry) offset = convertText(pack, entry.original.substring(0, offset)).length;
+    }
+    return { node, offset };
+  };
+
+  let convertEditor = async (preferredDirection) => {
+    if (busy) return false;
+    let root = getActiveEditor();
+    if (!root) return false;
+    busy = true;
+    try {
+      let converter = await getConverter();
+      if (!root.isConnected || getActiveEditor() !== root) return false;
+
+      let walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let entries = [];
+      let node;
+      while ((node = walker.nextNode())) {
+        if (!isEditableTextNode(node, root)) continue;
+        entries.push({ node, original: node.nodeValue });
+      }
+
+      let originalText = entries.map(item => item.original).join('');
+      if (!originalText) return 'empty';
+
+      let direction = preferredDirection;
+      let pack = converter[direction];
+      let convertedText = convertText(pack, originalText);
+
+      if (convertedText === originalText) {
+        direction = direction === 't2s' ? 's2t' : 't2s';
+        pack = converter[direction];
+        convertedText = convertText(pack, originalText);
+      }
+      if (convertedText === originalText) {
+        showNoChangeNotice();
+        return 'unchanged';
+      }
+
+      let changed = [];
+      let reconstructedText = '';
+      for (let item of entries) {
+        let result = convertText(pack, item.original);
+        reconstructedText += result;
+        if (result !== item.original) changed.push({ node: item.node, result });
+      }
+      if (reconstructedText !== convertedText) {
+        console.error('[Telegram Tongwen] Node reconstruction differs from full-text conversion.');
+        return false;
+      }
+
+      let selection = window.getSelection();
+      let anchor = selection && selection.anchorNode ? getSelectionPoint(selection, 'anchor', root, entries, pack) : null;
+      let focus = selection && selection.focusNode ? getSelectionPoint(selection, 'focus', root, entries, pack) : null;
+
+      for (let item of changed) item.node.nodeValue = item.result;
+      if (selection && anchor && focus && selection.setBaseAndExtent) {
+        try {
+          selection.setBaseAndExtent(anchor.node, anchor.offset, focus.node, focus.offset);
+        } catch (error) {
+          console.debug('[Telegram Tongwen] Selection restore skipped:', error);
+        }
+      }
+
+      let InputEventConstructor = root.ownerDocument.defaultView.InputEvent;
+      let inputEvent = InputEventConstructor ? new InputEventConstructor('input', {
+        bubbles: true,
+        cancelable: false,
+        inputType: 'insertReplacementText',
+        data: null
+      }) : new Event('input', { bubbles: true });
+      inputEvent.chatInputEditorUserInput = true;
+      root.dispatchEvent(inputEvent);
+      console.info(`[Telegram Tongwen] ${direction}: ${changed.length} text nodes converted.`);
+      return 'converted';
+    } catch (error) {
+      console.error('[Telegram Tongwen] Conversion failed:', error);
+      return false;
+    } finally {
+      busy = false;
+    }
+  };
+
+
+
+  let defaultTarget = 's';
+  let shortcutManager = globalThis.TWKShortcutManager?.create({
+    getValue: (key, fallback) => GM_getValue(key, fallback),
+    setValue: (key, value) => GM_setValue(key, value),
+    registerMenuCommand: (label, callback) => GM_registerMenuCommand(label, callback),
+    unregisterMenuCommand: id => GM_unregisterMenuCommand(id),
+    cooldown: 75,
+    canTrigger: () => !!getActiveEditor() && !busy,
+    onDefaultChange: target => {
+      defaultTarget = target;
+    },
+    onTrigger: async () => {
+      let direction = defaultTarget === 's' ? 't2s' : 's2t';
+      let result = await convertEditor(direction);
+      if (result === 'unchanged') console.info('[Telegram Tongwen] No difference in either conversion direction.');
+    }
+  });
+  if (shortcutManager) {
+    defaultTarget = shortcutManager.getDefaultTarget();
+  } else {
+    console.error('[Telegram Tongwen] Shortcut settings module failed to initialize.');
+  }
+  console.info('[Telegram Tongwen] Loaded. Full input text is converted to the preferred language, with opposite-direction fallback.');
 })();
