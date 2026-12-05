@@ -161,7 +161,7 @@
             </div>
             <div class="target">
               預設轉換語系：<strong id="target"></strong>
-              <div class="hint">每次快捷鍵會優先轉換為此語系；若整段文字沒有任何變化，則自動嘗試另一種語系。</div>
+              <div class="hint">每次快捷鍵會優先轉換為此語系。</div>
               <button id="toggleTarget">切換預設語系</button>
             </div>
             <div class="footer">設定保存在 Tampermonkey 本機儲存區。</div>
@@ -351,7 +351,7 @@
       });
       document.body.append(noticeElement);
     }
-    noticeElement.textContent = '沒有找到可轉換的字元，可能是簡繁共用字或非中文字。';
+    noticeElement.textContent = '沒有找到可轉換的字元，可能為簡繁共用字。';
     noticeElement.style.opacity = '1';
     clearTimeout(noticeTimer);
     noticeTimer = setTimeout(() => {
