@@ -11,6 +11,7 @@
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
 // @grant        GM_unregisterMenuCommand
+// @grant        GM_addValueChangeListener
 // ==/UserScript==
 
 (() => {
@@ -20,7 +21,7 @@
   let globalEnabled = GM_getValue('allSitesEnabled', false) === true;
   let globalToggleMenuId = null;
   let toggleGlobalEnabled = () => {
-    globalEnabled = !globalEnabled;
+    globalEnabled = GM_getValue('allSitesEnabled', false) !== true;
     GM_setValue('allSitesEnabled', globalEnabled);
     refreshGlobalToggleMenu();
     console.info('[Web Tongwen] Universal conversion ' + (globalEnabled ? 'enabled.' : 'disabled.'));
@@ -323,6 +324,12 @@
     return {
       getDefaultTarget: () => defaultTarget,
       getShortcut: () => ({ ...shortcut }),
+      refreshSettings: () => {
+        shortcut = { ...DEFAULT_SHORTCUT, ...(getValue('shortcut', DEFAULT_SHORTCUT) || {}) };
+        defaultTarget = getValue('defaultTarget', DEFAULT_TARGET) === 't' ? 't' : 's';
+        onDefaultChange(defaultTarget);
+        refreshMenus();
+      },
       openSettings,
       destroy: () => {
         stopRecording();
@@ -571,5 +578,13 @@
   } else {
     console.error('[Web Tongwen] Shortcut settings module failed to initialize.');
   }
+
+  GM_addValueChangeListener('allSitesEnabled', (key, oldValue, newValue) => {
+    globalEnabled = newValue === true;
+    refreshGlobalToggleMenu();
+  });
+  GM_addValueChangeListener('shortcut', () => shortcutManager?.refreshSettings());
+  GM_addValueChangeListener('defaultTarget', () => shortcutManager?.refreshSettings());
+
   console.info('[Web Tongwen] Loaded. Global switch defaults to OFF; conversion is limited to the active ContentEditable host.');
 })();
