@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         網頁通用 - 新同文堂 ContentEditable 繁簡轉換
 // @namespace    https://github.com/Mr-holysheep
-// @version      1.0.2
+// @version      1.0.3
 // @downloadURL  https://raw.githubusercontent.com/Mr-holysheep/storage/main/Tongwen-ContentEditable-AllSites.user.js
 // @updateURL    https://raw.githubusercontent.com/Mr-holysheep/storage/main/Tongwen-ContentEditable-AllSites.user.js
 // @description  在各網站的 ContentEditable 編輯區使用新同文堂官方字典進行繁簡轉換。
@@ -12,6 +12,9 @@
 // @grant        GM_registerMenuCommand
 // @grant        GM_unregisterMenuCommand
 // @grant        GM_addValueChangeListener
+// @grant        GM_xmlhttpRequest
+// @connect      cdn.jsdelivr.net
+// @connect      unpkg.com
 // ==/UserScript==
 
 (() => {
@@ -434,7 +437,29 @@
     }, 2400);
   };
 
-  let fetchDictionary = async (filename) => {
+  let requestDictionary = url => new Promise((resolve, reject) => {
+    GM_xmlhttpRequest({
+      method: 'GET',
+      url,
+      timeout: 20000,
+      onload: response => {
+        if (response.status < 200 || response.status >= 300) {
+          reject(new Error(`HTTP ${response.status}: ${url}`));
+          return;
+        }
+        try {
+          resolve(JSON.parse(response.responseText));
+        } catch (error) {
+          reject(new Error(`字典 JSON 解析失敗：${url}，${error.message}`));
+        }
+      },
+      onerror: () => reject(new Error(`字典請求失敗：${url}`)),
+      ontimeout: () => reject(new Error(`字典請求逾時：${url}`)),
+      onabort: () => reject(new Error(`字典請求遭到中止：${url}`))
+    });
+  });
+
+  let fetchDictionary = async filename => {
     let urls = [
       `https://cdn.jsdelivr.net/npm/tongwen-dict@${dictVersion}/dist/${filename}.min.json`,
       `https://unpkg.com/tongwen-dict@${dictVersion}/dist/${filename}.min.json`
@@ -442,11 +467,10 @@
     let lastError;
     for (let url of urls) {
       try {
-        let response = await fetch(url, { cache: 'force-cache', credentials: 'omit' });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        return await response.json();
+        return await requestDictionary(url);
       } catch (error) {
         lastError = error;
+        console.warn('[Web Tongwen] Dictionary source failed:', error.message);
       }
     }
     throw lastError || new Error(`無法載入字典：${filename}`);
