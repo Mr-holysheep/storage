@@ -1,5 +1,5 @@
 // ==UserScript==
-// @name         網頁通用 - 新同文堂繁簡轉換
+// @name         網頁通用 - 新同文堂-文字區繁簡轉換
 // @namespace    https://github.com/Mr-holysheep
 // @version      1.3.0
 // @downloadURL  https://raw.githubusercontent.com/Mr-holysheep/storage/main/Tongwen-ContentEditable-AllSites.user.js
