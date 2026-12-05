@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         網頁通用 - 新同文堂 ContentEditable 繁簡轉換
 // @namespace    https://github.com/Mr-holysheep
-// @version      1.2.0
+// @version      1.2.1
 // @downloadURL  https://raw.githubusercontent.com/Mr-holysheep/storage/main/Tongwen-ContentEditable-AllSites.user.js
 // @updateURL    https://raw.githubusercontent.com/Mr-holysheep/storage/main/Tongwen-ContentEditable-AllSites.user.js
 // @description  在各網站的 ContentEditable 編輯區使用新同文堂官方字典進行繁簡轉換。
@@ -23,6 +23,7 @@
   let isTopFrame = window.top === window.self;
   let siteEnabledKey = 'siteEnabled:' + location.origin;
   let siteEnabled = GM_getValue(siteEnabledKey, false) === true;
+  let siteToggleMenuId = 'web-tongwen-site-toggle';
 
   let runtimeActive = false;
   let runtimeReadyHandler = null;
@@ -44,6 +45,7 @@
     siteEnabled = enabled;
     if (siteEnabled) startRuntime();
     else stopRuntime();
+    updateSiteToggleMenu();
     console.info('[Web Tongwen] This site ' + (siteEnabled ? 'enabled.' : 'disabled.'));
   };
 
@@ -51,6 +53,11 @@
     let enabled = GM_getValue(siteEnabledKey, false) !== true;
     GM_setValue(siteEnabledKey, enabled);
     setSiteEnabled(enabled);
+  };
+
+  let updateSiteToggleMenu = () => {
+    if (!isTopFrame) return;
+    GM_registerMenuCommand('切換此網站繁簡轉換（目前：' + (siteEnabled ? '開啟' : '關閉') + '）', toggleSiteEnabled, { id: siteToggleMenuId });
   };
 
   let openShortcutSettings = () => {
@@ -661,7 +668,7 @@
   });
 
   if (isTopFrame) {
-    GM_registerMenuCommand('切換此網站繁簡轉換', toggleSiteEnabled);
+    updateSiteToggleMenu();
     GM_registerMenuCommand('設定繁簡轉換快捷鍵…', openShortcutSettings);
     GM_registerMenuCommand('切換預設轉換語系', togglePreferredTarget);
   }
