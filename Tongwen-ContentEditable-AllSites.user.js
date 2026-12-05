@@ -377,10 +377,6 @@
     };
   };
 
-  globalThis.TWKShortcutManager = { create };
-
-
-
   let showNoChangeNotice = () => {
     if (!document.body) return;
     if (!noticeElement) {
