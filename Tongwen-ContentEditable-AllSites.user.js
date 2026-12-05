@@ -16,6 +16,7 @@
 (() => {
   'use strict';
 
+  let isTopFrame = window.top === window.self;
   let globalEnabled = GM_getValue('allSitesEnabled', false) === true;
   let globalToggleMenuId = null;
   let toggleGlobalEnabled = () => {
@@ -25,6 +26,7 @@
     console.info('[Web Tongwen] Universal conversion ' + (globalEnabled ? 'enabled.' : 'disabled.'));
   };
   let refreshGlobalToggleMenu = () => {
+    if (!isTopFrame) return;
     if (globalToggleMenuId !== null) GM_unregisterMenuCommand(globalToggleMenuId);
     globalToggleMenuId = GM_registerMenuCommand(
       '全網站繁簡轉換：' + (globalEnabled ? '已啟用' : '已停用') + '（點擊切換）',
@@ -549,10 +551,12 @@
   let shortcutManager = globalThis.TWKShortcutManager?.create({
     getValue: (key, fallback) => GM_getValue(key, fallback),
     setValue: (key, value) => GM_setValue(key, value),
-    registerMenuCommand: (label, callback) => GM_registerMenuCommand(label, callback),
-    unregisterMenuCommand: id => GM_unregisterMenuCommand(id),
+    registerMenuCommand: (label, callback) => isTopFrame ? GM_registerMenuCommand(label, callback) : null,
+    unregisterMenuCommand: id => {
+      if (isTopFrame && id !== null) GM_unregisterMenuCommand(id);
+    },
     cooldown: 75,
-    canTrigger: () => globalEnabled && !!getActiveEditor() && !busy,
+    canTrigger: () => GM_getValue('allSitesEnabled', false) === true && !!getActiveEditor() && !busy,
     onDefaultChange: target => {
       defaultTarget = target;
     },
