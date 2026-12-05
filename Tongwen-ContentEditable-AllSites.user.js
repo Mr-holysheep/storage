@@ -441,6 +441,7 @@
     GM_xmlhttpRequest({
       method: 'GET',
       url,
+      anonymous: true,
       timeout: 20000,
       onload: response => {
         if (response.status < 200 || response.status >= 300) {
