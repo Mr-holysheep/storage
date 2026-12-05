@@ -436,9 +436,17 @@
   let activeEditor = null;
   let getEditingHost = target => {
     let element = target instanceof Element ? target : target?.parentElement;
-    if (!element) return null;
-    let editor = element.closest('[contenteditable]');
-    return editor instanceof HTMLElement && editor.isContentEditable ? editor : null;
+    while (element) {
+      if (element.hasAttribute('contenteditable')) {
+        let value = (element.getAttribute('contenteditable') || '').toLowerCase();
+        if (value === 'false') return null;
+        if (value === '' || value === 'true' || value === 'plaintext-only') {
+          return element instanceof HTMLElement && element.isContentEditable ? element : null;
+        }
+      }
+      element = element.parentElement;
+    }
+    return null;
   };
 
   let updateActiveEditor = event => {
@@ -457,9 +465,17 @@
   };
 
   let isEditableTextNode = (node, root) => {
-    if (!node.nodeValue || !node.parentElement) return false;
-    if (node.parentElement.closest('[contenteditable="false"], [data-opaque-rich-block]')) return false;
-    return root.contains(node);
+    if (!node.nodeValue || !node.parentElement || !root.contains(node)) return false;
+    let parent = node.parentElement;
+    while (parent && parent !== root) {
+      if (parent.hasAttribute('data-opaque-rich-block')) return false;
+      if (parent.hasAttribute('contenteditable')) {
+        let value = (parent.getAttribute('contenteditable') || '').toLowerCase();
+        if (value === 'false' || value === '' || value === 'true' || value === 'plaintext-only') return false;
+      }
+      parent = parent.parentElement;
+    }
+    return true;
   };
 
   let getSelectionPoint = (selection, key, root, entries, pack) => {
