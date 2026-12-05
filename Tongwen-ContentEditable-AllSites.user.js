@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         網頁通用 - 新同文堂 ContentEditable 繁簡轉換
 // @namespace    https://github.com/Mr-holysheep
-// @version      1.1.2
+// @version      1.2.0
 // @downloadURL  https://raw.githubusercontent.com/Mr-holysheep/storage/main/Tongwen-ContentEditable-AllSites.user.js
 // @updateURL    https://raw.githubusercontent.com/Mr-holysheep/storage/main/Tongwen-ContentEditable-AllSites.user.js
 // @description  在各網站的 ContentEditable 編輯區使用新同文堂官方字典進行繁簡轉換。
@@ -10,7 +10,6 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
-// @grant        GM_unregisterMenuCommand
 // @grant        GM_addValueChangeListener
 // @grant        GM_removeValueChangeListener
 // @grant        GM_xmlhttpRequest
@@ -40,11 +39,6 @@
   let startRuntime = () => {};
   let stopRuntime = () => {};
 
-  let registerSiteToggleMenu = () => {
-    if (!isTopFrame) return;
-    GM_registerMenuCommand('切換此網站繁簡轉換', toggleSiteEnabled);
-  };
-
   let setSiteEnabled = enabled => {
     if (siteEnabled === enabled) return;
     siteEnabled = enabled;
@@ -57,6 +51,21 @@
     let enabled = GM_getValue(siteEnabledKey, false) !== true;
     GM_setValue(siteEnabledKey, enabled);
     setSiteEnabled(enabled);
+  };
+
+  let openShortcutSettings = () => {
+    if (!shortcutManager) {
+      console.info('[Web Tongwen] 請先啟用此網站的繁簡轉換，再設定快捷鍵。');
+      return;
+    }
+    shortcutManager.openSettings();
+  };
+
+  let togglePreferredTarget = () => {
+    let target = GM_getValue('defaultTarget', DEFAULT_TARGET) === 't' ? 's' : 't';
+    GM_setValue('defaultTarget', target);
+    shortcutManager?.refreshSettings();
+    console.info('[Web Tongwen] Default target: ' + (target === 's' ? 'Simplified Chinese.' : 'Traditional Chinese.'));
   };
 
   let DEFAULT_SHORTCUT = {
@@ -73,15 +82,11 @@
   let create = (options = {}) => {
     let getValue = options.getValue;
     let setValue = options.setValue;
-    let registerMenuCommand = options.registerMenuCommand;
-    let unregisterMenuCommand = options.unregisterMenuCommand;
     let canTrigger = options.canTrigger || (() => true);
     let onTrigger = options.onTrigger || (() => {});
     let onDefaultChange = options.onDefaultChange || (() => {});
     let shortcut = { ...DEFAULT_SHORTCUT, ...(getValue('shortcut', DEFAULT_SHORTCUT) || {}) };
     let defaultTarget = getValue('defaultTarget', DEFAULT_TARGET) === 't' ? 't' : 's';
-    let shortcutMenuId = null;
-    let targetMenuId = null;
     let settingsHost = null;
     let recording = false;
     let recordCandidate = null;
@@ -131,19 +136,6 @@
       return parts.join(' + ') || '尚未設定';
     };
 
-    let refreshMenus = () => {
-      if (typeof unregisterMenuCommand === 'function') {
-        if (shortcutMenuId !== null) unregisterMenuCommand(shortcutMenuId);
-        if (targetMenuId !== null) unregisterMenuCommand(targetMenuId);
-      }
-      if (typeof registerMenuCommand !== 'function') return;
-      shortcutMenuId = registerMenuCommand('設定繁簡轉換快捷鍵…', openSettings);
-      targetMenuId = registerMenuCommand(
-        '預設轉換語系：' + (defaultTarget === 's' ? '簡體' : '繁體') + '（點擊切換）',
-        toggleDefaultTarget
-      );
-    };
-
     let saveValue = (key, value) => {
       if (typeof setValue === 'function') setValue(key, value);
     };
@@ -152,7 +144,6 @@
       defaultTarget = defaultTarget === 's' ? 't' : 's';
       saveValue('defaultTarget', defaultTarget);
       onDefaultChange(defaultTarget);
-      refreshMenus();
     };
 
     let closeSettings = () => {
@@ -295,7 +286,6 @@
         saveValue('shortcut', shortcut);
         current.textContent = formatShortcut(shortcut);
         closeSettings();
-        refreshMenus();
       });
       shadow.getElementById('cancel').addEventListener('click', closeSettings);
       toggleTargetButton.addEventListener('click', () => {
@@ -345,25 +335,20 @@
 
     window.addEventListener('keydown', handleKeydown, true);
     window.addEventListener('keyup', handleKeyup, true);
-    refreshMenus();
 
     return {
       getDefaultTarget: () => defaultTarget,
+      openSettings,
       refreshSettings: () => {
         shortcut = { ...DEFAULT_SHORTCUT, ...(getValue('shortcut', DEFAULT_SHORTCUT) || {}) };
         defaultTarget = getValue('defaultTarget', DEFAULT_TARGET) === 't' ? 't' : 's';
         onDefaultChange(defaultTarget);
-        refreshMenus();
       },
       destroy: () => {
         stopRecording();
         window.removeEventListener('keydown', handleKeydown, true);
         window.removeEventListener('keyup', handleKeyup, true);
         if (settingsHost) settingsHost.remove();
-        if (typeof unregisterMenuCommand === 'function') {
-          if (shortcutMenuId !== null) unregisterMenuCommand(shortcutMenuId);
-          if (targetMenuId !== null) unregisterMenuCommand(targetMenuId);
-        }
       }
     };
   };
@@ -620,10 +605,6 @@
     shortcutManager = create({
       getValue: (key, fallback) => GM_getValue(key, fallback),
       setValue: (key, value) => GM_setValue(key, value),
-      registerMenuCommand: (label, callback) => isTopFrame ? GM_registerMenuCommand(label, callback) : null,
-      unregisterMenuCommand: id => {
-        if (isTopFrame && id !== null) GM_unregisterMenuCommand(id);
-      },
       cooldown: 75,
       canTrigger: () => siteEnabled && runtimeActive && !!getActiveEditor() && !busy,
       onDefaultChange: target => {
@@ -679,6 +660,10 @@
     setSiteEnabled(newValue === true);
   });
 
-  registerSiteToggleMenu();
+  if (isTopFrame) {
+    GM_registerMenuCommand('切換此網站繁簡轉換', toggleSiteEnabled);
+    GM_registerMenuCommand('設定繁簡轉換快捷鍵…', openShortcutSettings);
+    GM_registerMenuCommand('切換預設轉換語系', togglePreferredTarget);
+  }
   if (siteEnabled) startRuntime();
 })();
