@@ -68,13 +68,6 @@
     shortcutManager.openSettings();
   };
 
-  let togglePreferredTarget = () => {
-    let target = GM_getValue('defaultTarget', DEFAULT_TARGET) === 't' ? 's' : 't';
-    GM_setValue('defaultTarget', target);
-    shortcutManager?.refreshSettings();
-    console.info('[Web Tongwen] Default target: ' + (target === 's' ? 'Simplified Chinese.' : 'Traditional Chinese.'));
-  };
-
   let DEFAULT_SHORTCUT = {
     code: '',
     key: '',
@@ -669,8 +662,7 @@
 
   if (isTopFrame) {
     updateSiteToggleMenu();
-    GM_registerMenuCommand('設定繁簡轉換快捷鍵…', openShortcutSettings);
-    GM_registerMenuCommand('切換預設轉換語系', togglePreferredTarget);
+    GM_registerMenuCommand('設定快速鍵與預設語系', openShortcutSettings);
   }
   if (siteEnabled) startRuntime();
 })();
