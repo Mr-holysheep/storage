@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         網頁通用 - 新同文堂 ContentEditable 繁簡轉換
 // @namespace    https://github.com/Mr-holysheep
-// @version      1.0.3
+// @version      1.1.0
 // @downloadURL  https://raw.githubusercontent.com/Mr-holysheep/storage/main/Tongwen-ContentEditable-AllSites.user.js
 // @updateURL    https://raw.githubusercontent.com/Mr-holysheep/storage/main/Tongwen-ContentEditable-AllSites.user.js
 // @description  在各網站的 ContentEditable 編輯區使用新同文堂官方字典進行繁簡轉換。
@@ -12,6 +12,7 @@
 // @grant        GM_registerMenuCommand
 // @grant        GM_unregisterMenuCommand
 // @grant        GM_addValueChangeListener
+// @grant        GM_removeValueChangeListener
 // @grant        GM_xmlhttpRequest
 // @connect      cdn.jsdelivr.net
 // @connect      unpkg.com
@@ -21,27 +22,49 @@
   'use strict';
 
   let isTopFrame = window.top === window.self;
-  let globalEnabled = GM_getValue('allSitesEnabled', false) === true;
-  // [DIAGNOSTIC] BEGIN: remove this helper and all callsites marked [DIAGNOSTIC] to clean up.
-  let diagnostic = (stage, details = {}) => console.info('[Web Tongwen][DIAGNOSTIC] ' + stage, details);
-  // [DIAGNOSTIC] END helper.
-  let globalToggleMenuId = null;
-  let toggleGlobalEnabled = () => {
-    globalEnabled = GM_getValue('allSitesEnabled', false) !== true;
-    GM_setValue('allSitesEnabled', globalEnabled);
-    diagnostic('global-toggle', { enabled: globalEnabled });
-    refreshGlobalToggleMenu();
-    console.info('[Web Tongwen] Universal conversion ' + (globalEnabled ? 'enabled.' : 'disabled.'));
-  };
-  let refreshGlobalToggleMenu = () => {
+  let siteEnabledKey = 'siteEnabled:' + location.origin;
+  let siteEnabled = GM_getValue(siteEnabledKey, false) === true;
+  let siteToggleMenuId = null;
+  let runtimeActive = false;
+  let runtimeReadyHandler = null;
+  let runtimeGeneration = 0;
+  let shortcutManager = null;
+  let defaultTarget = 's';
+  let activeEditor = null;
+  let settingListenerIds = [];
+  let dictVersion = '1.0.2';
+  let dictCache = null;
+  let busy = false;
+  let noticeElement = null;
+  let noticeTimer = 0;
+  let startRuntime = () => {};
+  let stopRuntime = () => {};
+
+  let refreshSiteToggleMenu = () => {
     if (!isTopFrame) return;
-    if (globalToggleMenuId !== null) GM_unregisterMenuCommand(globalToggleMenuId);
-    globalToggleMenuId = GM_registerMenuCommand(
-      '全網站繁簡轉換：' + (globalEnabled ? '已啟用' : '已停用') + '（點擊切換）',
-      toggleGlobalEnabled
+    if (siteToggleMenuId !== null) GM_unregisterMenuCommand(siteToggleMenuId);
+    siteToggleMenuId = GM_registerMenuCommand(
+      '此網站繁簡轉換：' + (siteEnabled ? '已啟用' : '已停用') + '（點擊切換）',
+      toggleSiteEnabled
     );
   };
-  refreshGlobalToggleMenu();
+
+  let setSiteEnabled = enabled => {
+    if (siteEnabled === enabled) {
+      refreshSiteToggleMenu();
+      return;
+    }
+    siteEnabled = enabled;
+    if (siteEnabled) startRuntime();
+    else stopRuntime();
+    refreshSiteToggleMenu();
+  };
+
+  let toggleSiteEnabled = () => {
+    let enabled = GM_getValue(siteEnabledKey, false) !== true;
+    GM_setValue(siteEnabledKey, enabled);
+    setSiteEnabled(enabled);
+  };
 
   let DEFAULT_SHORTCUT = {
     code: '',
@@ -79,11 +102,8 @@
 
     let trigger = () => {
       let now = performance.now();
-      // [DIAGNOSTIC]
-      diagnostic('shortcut-trigger-attempt', { cooldownRemaining: Math.max(0, cooldown - (now - lastTriggerAt)) });
       if (now - lastTriggerAt < cooldown) return;
       lastTriggerAt = now;
-      diagnostic('shortcut-trigger-fired');
       onTrigger();
     };
 
@@ -295,71 +315,32 @@
     };
 
     let handleKeydown = event => {
-      let isModifier = isModifierCode(event.code);
-      let hasShortcutModifiers = event.ctrlKey || event.altKey || event.shiftKey || event.metaKey;
-      if (recording || event.defaultPrevented || event.isComposing || event.repeat) {
-        // [DIAGNOSTIC]
-        if (isModifier || hasShortcutModifiers) diagnostic('keydown-ignored', {
-          code: event.code,
-          recording,
-          defaultPrevented: event.defaultPrevented,
-          isComposing: event.isComposing,
-          repeat: event.repeat
-        });
-        return;
-      }
+      if (recording || event.defaultPrevented || event.isComposing || event.repeat) return;
       if (shortcut.modifierOnly) {
-        if (isModifier) {
-          let matches = modifiersMatch(event, shortcut);
-          let altGraph = !!event.getModifierState?.('AltGraph');
-          let allowed = matches && !altGraph ? !!canTrigger() : false;
-          // [DIAGNOSTIC]
-          diagnostic('modifier-keydown', {
-            code: event.code,
-            modifiers: getModifiers(event),
-            matchesShortcut: matches,
-            altGraph,
-            globalEnabled: typeof GM_getValue === 'function' ? GM_getValue('allSitesEnabled', false) === true : null,
-            triggerAllowed: allowed,
-            chordWasArmed: runtimeChordArmed
-          });
-          if (matches && !altGraph) {
+        if (isModifierCode(event.code)) {
+          if (modifiersMatch(event, shortcut) && !event.getModifierState?.('AltGraph')) {
             runtimeChordArmed = true;
-            runtimeChordCanTrigger = allowed;
+            runtimeChordCanTrigger = !!canTrigger();
           } else if (runtimeChordArmed) {
             runtimeChordArmed = false;
             runtimeChordCanTrigger = false;
           }
         } else if (runtimeChordArmed) {
-          // [DIAGNOSTIC]
-          diagnostic('modifier-chord-cancelled-by-key', { code: event.code });
           runtimeChordArmed = false;
           runtimeChordCanTrigger = false;
         }
         return;
       }
-      let matchesKeyShortcut = event.code === shortcut.code && modifiersMatch(event, shortcut);
-      if (matchesKeyShortcut) {
-        let allowed = !!canTrigger();
-        // [DIAGNOSTIC]
-        diagnostic('key-shortcut-keydown', { code: event.code, triggerAllowed: allowed });
-        if (!allowed) return;
-        event.preventDefault();
-        event.stopPropagation();
-        event.stopImmediatePropagation();
-        trigger();
-      }
+      if (event.code !== shortcut.code || !modifiersMatch(event, shortcut)) return;
+      if (!canTrigger()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      trigger();
     };
 
     let handleKeyup = event => {
-      if (recording || !shortcut.modifierOnly || !isModifierCode(event.code)) return;
-      // [DIAGNOSTIC]
-      diagnostic('modifier-keyup', {
-        code: event.code,
-        chordWasArmed: runtimeChordArmed,
-        triggerWasAllowed: runtimeChordCanTrigger
-      });
-      if (!runtimeChordArmed) return;
+      if (recording || !shortcut.modifierOnly || !runtimeChordArmed || !isModifierCode(event.code)) return;
       runtimeChordArmed = false;
       if (!runtimeChordCanTrigger) return;
       runtimeChordCanTrigger = false;
@@ -399,12 +380,6 @@
   globalThis.TWKShortcutManager = { create };
 
 
-
-  let dictVersion = '1.0.2';
-  let dictCache = null;
-  let busy = false;
-  let noticeElement = null;
-  let noticeTimer = 0;
 
   let showNoChangeNotice = () => {
     if (!document.body) return;
@@ -507,16 +482,6 @@
     return dictCache;
   };
 
-  let activeEditor = null;
-  // [DIAGNOSTIC] Summarizes DOM nodes without logging the user's typed text.
-  let describeElement = element => element instanceof Element ? {
-    tag: element.tagName,
-    id: element.id || '',
-    className: typeof element.className === 'string' ? element.className : '',
-    contenteditable: element.getAttribute('contenteditable'),
-    isContentEditable: element.isContentEditable
-  } : null;
-
   let getEditingHost = target => {
     let element = target instanceof Element ? target : target?.parentElement;
     while (element) {
@@ -536,18 +501,7 @@
     let path = event.composedPath?.() || [];
     let target = path.find(item => item instanceof Element) || event.target;
     activeEditor = getEditingHost(target);
-    // [DIAGNOSTIC]
-    diagnostic('editor-detection-' + event.type, {
-      target: describeElement(target),
-      activeElement: describeElement(document.activeElement),
-      detectedEditor: describeElement(activeEditor),
-      path: path.filter(item => item instanceof Element).slice(0, 6).map(describeElement)
-    });
   };
-
-  document.addEventListener('pointerdown', updateActiveEditor, true);
-  document.addEventListener('focusin', updateActiveEditor, true);
-  activeEditor = getEditingHost(document.activeElement);
 
   let getActiveEditor = () => {
     if (!activeEditor?.isConnected || !activeEditor.isContentEditable) return null;
@@ -579,21 +533,12 @@
     return { node, offset };
   };
 
-  let convertEditor = async (preferredDirection) => {
-    if (busy) {
-      // [DIAGNOSTIC]
-      diagnostic('conversion-skipped-busy');
-      return false;
-    }
+  let convertEditor = async preferredDirection => {
+    if (!runtimeActive || busy) return false;
     let root = getActiveEditor();
-    if (!root) {
-      // [DIAGNOSTIC]
-      diagnostic('conversion-stopped-no-active-editor', { activeElement: describeElement(document.activeElement) });
-      return false;
-    }
+    if (!root) return false;
+    let generation = runtimeGeneration;
     busy = true;
-    // [DIAGNOSTIC]
-    diagnostic('conversion-start', { root: describeElement(root), preferredDirection });
     try {
       let walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
       let entries = [];
@@ -604,25 +549,11 @@
       }
 
       let originalText = entries.map(item => item.original).join('');
-      let hasHan = /\p{Script=Han}/u.test(originalText);
-      // [DIAGNOSTIC] Log lengths and flags only; never log actual message text.
-      diagnostic('conversion-text-scan', { textNodeCount: entries.length, textLength: originalText.length, hasHan, rootStillConnected: root.isConnected });
-      if (!originalText.trim()) {
-        diagnostic('conversion-stopped-empty');
-        return 'empty';
-      }
-      if (!hasHan) {
-        diagnostic('conversion-stopped-no-han');
-        return 'no-han';
-      }
+      if (!originalText.trim()) return 'empty';
+      if (!/\p{Script=Han}/u.test(originalText)) return 'no-han';
 
       let converter = await getConverter();
-      // [DIAGNOSTIC]
-      diagnostic('dictionary-ready', { loaded: !!converter });
-      if (!root.isConnected || getActiveEditor() !== root) {
-        diagnostic('conversion-stopped-editor-changed', { rootConnected: root.isConnected, currentEditor: describeElement(getActiveEditor()) });
-        return false;
-      }
+      if (!runtimeActive || generation !== runtimeGeneration || !root.isConnected || getActiveEditor() !== root) return false;
 
       let direction = preferredDirection;
       let pack = converter[direction];
@@ -634,8 +565,6 @@
         convertedText = convertText(pack, originalText);
       }
       if (convertedText === originalText) {
-        // [DIAGNOSTIC]
-        diagnostic('conversion-stopped-no-difference', { firstDirection: preferredDirection, secondDirection: direction });
         showNoChangeNotice();
         return 'unchanged';
       }
@@ -656,8 +585,7 @@
       let anchor = selection && selection.anchorNode ? getSelectionPoint(selection, 'anchor', root, entries, pack) : null;
       let focus = selection && selection.focusNode ? getSelectionPoint(selection, 'focus', root, entries, pack) : null;
 
-      // [DIAGNOSTIC]
-      diagnostic('conversion-applying-dom-changes', { changedTextNodes: changed.length, direction });
+      if (!runtimeActive || generation !== runtimeGeneration) return false;
       for (let item of changed) item.node.nodeValue = item.result;
       if (selection && anchor && focus && selection.setBaseAndExtent) {
         try {
@@ -677,66 +605,95 @@
       inputEvent.chatInputEditorUserInput = true;
       root.dispatchEvent(inputEvent);
       console.info(`[Web Tongwen] ${direction}: ${changed.length} text nodes converted.`);
-      // [DIAGNOSTIC]
-      diagnostic('conversion-complete', { direction, changedTextNodes: changed.length });
       return 'converted';
     } catch (error) {
       console.error('[Web Tongwen] Conversion failed:', error);
-      // [DIAGNOSTIC]
-      diagnostic('conversion-error', { name: error.name, message: error.message, stack: error.stack });
       return false;
     } finally {
-      busy = false;
+      if (generation === runtimeGeneration) busy = false;
     }
   };
 
 
 
-  let defaultTarget = 's';
-  let shortcutManager = globalThis.TWKShortcutManager?.create({
-    getValue: (key, fallback) => GM_getValue(key, fallback),
-    setValue: (key, value) => GM_setValue(key, value),
-    registerMenuCommand: (label, callback) => isTopFrame ? GM_registerMenuCommand(label, callback) : null,
-    unregisterMenuCommand: id => {
-      if (isTopFrame && id !== null) GM_unregisterMenuCommand(id);
-    },
-    cooldown: 75,
-    canTrigger: () => GM_getValue('allSitesEnabled', false) === true && !!getActiveEditor() && !busy,
-    onDefaultChange: target => {
-      defaultTarget = target;
-    },
-    onTrigger: async () => {
-      let direction = defaultTarget === 's' ? 't2s' : 's2t';
-      // [DIAGNOSTIC]
-      diagnostic('conversion-triggered', { direction, defaultTarget });
-      let result = await convertEditor(direction);
-      // [DIAGNOSTIC]
-      diagnostic('conversion-result', { result });
-      if (result === 'unchanged') console.info('[Web Tongwen] No difference in either conversion direction.');
+  startRuntime = () => {
+    if (!siteEnabled || runtimeActive || runtimeReadyHandler) return;
+    if (document.readyState === 'loading') {
+      runtimeReadyHandler = () => {
+        runtimeReadyHandler = null;
+        startRuntime();
+      };
+      document.addEventListener('DOMContentLoaded', runtimeReadyHandler, { once: true });
+      return;
     }
-  });
-  if (shortcutManager) {
-    defaultTarget = shortcutManager.getDefaultTarget();
-  } else {
-    console.error('[Web Tongwen] Shortcut settings module failed to initialize.');
-  }
 
-  GM_addValueChangeListener('allSitesEnabled', (key, oldValue, newValue) => {
-    globalEnabled = newValue === true;
-    refreshGlobalToggleMenu();
-  });
-  GM_addValueChangeListener('shortcut', () => shortcutManager?.refreshSettings());
-  GM_addValueChangeListener('defaultTarget', () => shortcutManager?.refreshSettings());
+    runtimeActive = true;
+    activeEditor = getEditingHost(document.activeElement);
+    document.addEventListener('pointerdown', updateActiveEditor, true);
+    document.addEventListener('focusin', updateActiveEditor, true);
 
-  // [DIAGNOSTIC] Startup snapshot; excludes page text and other user content.
-  diagnostic('startup', {
-    url: location.href,
-    isTopFrame,
-    globalEnabled: GM_getValue('allSitesEnabled', false) === true,
-    shortcut: shortcutManager?.getShortcut() || null,
-    activeElement: describeElement(document.activeElement),
-    detectedEditor: describeElement(getActiveEditor())
+    shortcutManager = create({
+      getValue: (key, fallback) => GM_getValue(key, fallback),
+      setValue: (key, value) => GM_setValue(key, value),
+      registerMenuCommand: (label, callback) => isTopFrame ? GM_registerMenuCommand(label, callback) : null,
+      unregisterMenuCommand: id => {
+        if (isTopFrame && id !== null) GM_unregisterMenuCommand(id);
+      },
+      cooldown: 75,
+      canTrigger: () => siteEnabled && runtimeActive && !!getActiveEditor() && !busy,
+      onDefaultChange: target => {
+        defaultTarget = target;
+      },
+      onTrigger: async () => {
+        let direction = defaultTarget === 's' ? 't2s' : 's2t';
+        let result = await convertEditor(direction);
+        if (result === 'unchanged') console.info('[Web Tongwen] No difference in either conversion direction.');
+      }
+    });
+
+    if (shortcutManager) {
+      defaultTarget = shortcutManager.getDefaultTarget();
+    } else {
+      console.error('[Web Tongwen] Shortcut settings module failed to initialize.');
+    }
+
+    settingListenerIds = [
+      GM_addValueChangeListener('shortcut', () => shortcutManager?.refreshSettings()),
+      GM_addValueChangeListener('defaultTarget', () => shortcutManager?.refreshSettings())
+    ];
+  };
+
+  stopRuntime = () => {
+    if (runtimeReadyHandler) {
+      document.removeEventListener('DOMContentLoaded', runtimeReadyHandler);
+      runtimeReadyHandler = null;
+    }
+    if (!runtimeActive) return;
+
+    runtimeActive = false;
+    runtimeGeneration++;
+    busy = false;
+    activeEditor = null;
+
+    document.removeEventListener('pointerdown', updateActiveEditor, true);
+    document.removeEventListener('focusin', updateActiveEditor, true);
+
+    for (let id of settingListenerIds) GM_removeValueChangeListener(id);
+    settingListenerIds = [];
+
+    shortcutManager?.destroy();
+    shortcutManager = null;
+
+    if (noticeTimer) clearTimeout(noticeTimer);
+    noticeTimer = 0;
+    noticeElement?.remove();
+    noticeElement = null;
+  };
+
+  let siteEnabledListenerId = GM_addValueChangeListener(siteEnabledKey, (key, oldValue, newValue) => {
+    setSiteEnabled(newValue === true);
   });
 
-  console.info('[Web Tongwen] Loaded. Global switch defaults to OFF; conversion is limited to the active ContentEditable host.');
+  refreshSiteToggleMenu();
+  if (siteEnabled) startRuntime();
 })();
