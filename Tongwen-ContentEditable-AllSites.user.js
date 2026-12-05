@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         網頁通用 - 新同文堂 ContentEditable 繁簡轉換
 // @namespace    https://github.com/Mr-holysheep
-// @version      1.1.0
+// @version      1.1.1
 // @downloadURL  https://raw.githubusercontent.com/Mr-holysheep/storage/main/Tongwen-ContentEditable-AllSites.user.js
 // @updateURL    https://raw.githubusercontent.com/Mr-holysheep/storage/main/Tongwen-ContentEditable-AllSites.user.js
 // @description  在各網站的 ContentEditable 編輯區使用新同文堂官方字典進行繁簡轉換。
@@ -50,14 +50,11 @@
   };
 
   let setSiteEnabled = enabled => {
-    if (siteEnabled === enabled) {
-      refreshSiteToggleMenu();
-      return;
-    }
+    if (siteEnabled === enabled) return;
     siteEnabled = enabled;
+    refreshSiteToggleMenu();
     if (siteEnabled) startRuntime();
     else stopRuntime();
-    refreshSiteToggleMenu();
   };
 
   let toggleSiteEnabled = () => {
@@ -356,14 +353,12 @@
 
     return {
       getDefaultTarget: () => defaultTarget,
-      getShortcut: () => ({ ...shortcut }),
       refreshSettings: () => {
         shortcut = { ...DEFAULT_SHORTCUT, ...(getValue('shortcut', DEFAULT_SHORTCUT) || {}) };
         defaultTarget = getValue('defaultTarget', DEFAULT_TARGET) === 't' ? 't' : 's';
         onDefaultChange(defaultTarget);
         refreshMenus();
       },
-      openSettings,
       destroy: () => {
         stopRecording();
         window.removeEventListener('keydown', handleKeydown, true);
@@ -508,7 +503,6 @@
     if (!node.nodeValue || !node.parentElement || !root.contains(node)) return false;
     let parent = node.parentElement;
     while (parent && parent !== root) {
-      if (parent.hasAttribute('data-opaque-rich-block')) return false;
       if (parent.hasAttribute('contenteditable')) {
         let value = (parent.getAttribute('contenteditable') || '').toLowerCase();
         if (value === 'false' || value === '' || value === 'true' || value === 'plaintext-only') return false;
@@ -598,7 +592,6 @@
         inputType: 'insertReplacementText',
         data: null
       }) : new Event('input', { bubbles: true });
-      inputEvent.chatInputEditorUserInput = true;
       root.dispatchEvent(inputEvent);
       console.info(`[Web Tongwen] ${direction}: ${changed.length} text nodes converted.`);
       return 'converted';
@@ -686,7 +679,7 @@
     noticeElement = null;
   };
 
-  let siteEnabledListenerId = GM_addValueChangeListener(siteEnabledKey, (key, oldValue, newValue) => {
+  GM_addValueChangeListener(siteEnabledKey, (key, oldValue, newValue) => {
     setSiteEnabled(newValue === true);
   });
 
