@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Telegram Web K - 新同文堂輸入框繁簡轉換
 // @namespace    https://github.com/Mr-holysheep
-// @version      1.3.1
+// @version      1.3.2
 // @downloadURL  https://raw.githubusercontent.com/Mr-holysheep/storage/main/TelegramWebK-Tongwen-Input.user.js
 // @updateURL    https://raw.githubusercontent.com/Mr-holysheep/storage/main/TelegramWebK-Tongwen-Input.user.js
 // @description  在 Telegram Web K 訊息輸入框使用新同文堂官方字典進行繁簡轉換，保留編輯器格式與游標。
@@ -452,9 +452,6 @@
     if (!root) return false;
     busy = true;
     try {
-      let converter = await getConverter();
-      if (!root.isConnected || getActiveEditor() !== root) return false;
-
       let walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
       let entries = [];
       let node;
@@ -465,6 +462,10 @@
 
       let originalText = entries.map(item => item.original).join('');
       if (!originalText.trim()) return 'empty';
+      if (!/\p{Script=Han}/u.test(originalText)) return 'no-han';
+
+      let converter = await getConverter();
+      if (!root.isConnected || getActiveEditor() !== root) return false;
 
       let direction = preferredDirection;
       let pack = converter[direction];
