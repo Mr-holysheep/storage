@@ -1,10 +1,10 @@
 // ==UserScript==
-// @name         網頁通用 - 新同文堂 ContentEditable 繁簡轉換
+// @name         網頁通用 - 新同文堂繁簡轉換
 // @namespace    https://github.com/Mr-holysheep
-// @version      1.2.2
+// @version      1.3.0
 // @downloadURL  https://raw.githubusercontent.com/Mr-holysheep/storage/main/Tongwen-ContentEditable-AllSites.user.js
 // @updateURL    https://raw.githubusercontent.com/Mr-holysheep/storage/main/Tongwen-ContentEditable-AllSites.user.js
-// @description  在各網站的 ContentEditable 編輯區使用新同文堂官方字典進行繁簡轉換。
+// @description  在各網站的 ContentEditable 與一般文字輸入欄位使用新同文堂官方字典進行繁簡轉換。
 // @match        *://*/*
 // @run-at       document-idle
 // @grant        GM_getValue
@@ -454,9 +454,17 @@
     return dictCache;
   };
 
+  let isTextControl = element => {
+    if (element instanceof HTMLTextAreaElement) return true;
+    if (!(element instanceof HTMLInputElement)) return false;
+    return ['text', 'search', 'url', 'tel', 'email'].includes(element.type);
+  };
+
   let getEditingHost = target => {
     let element = target instanceof Element ? target : target?.parentElement;
     while (element) {
+      if (isTextControl(element)) return element;
+      if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) return null;
       if (element.hasAttribute('contenteditable')) {
         let value = (element.getAttribute('contenteditable') || '').toLowerCase();
         if (value === 'false') return null;
@@ -476,8 +484,9 @@
   };
 
   let getActiveEditor = () => {
-    if (!activeEditor?.isConnected || !activeEditor.isContentEditable) return null;
-    return activeEditor;
+    if (!activeEditor?.isConnected) return null;
+    if (isTextControl(activeEditor)) return activeEditor.disabled || activeEditor.readOnly ? null : activeEditor;
+    return activeEditor.isContentEditable ? activeEditor : null;
   };
 
   let isEditableTextNode = (node, root) => {
@@ -511,15 +520,20 @@
     let generation = runtimeGeneration;
     busy = true;
     try {
-      let walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let textControl = isTextControl(root);
       let entries = [];
-      let node;
-      while ((node = walker.nextNode())) {
-        if (!isEditableTextNode(node, root)) continue;
-        entries.push({ node, original: node.nodeValue });
+      let originalText;
+      if (textControl) {
+        originalText = root.value;
+      } else {
+        let walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = walker.nextNode())) {
+          if (!isEditableTextNode(node, root)) continue;
+          entries.push({ node, original: node.nodeValue });
+        }
+        originalText = entries.map(item => item.original).join('');
       }
-
-      let originalText = entries.map(item => item.original).join('');
       if (!originalText.trim()) return 'empty';
       if (!/\p{Script=Han}/u.test(originalText)) return 'no-han';
 
@@ -538,6 +552,42 @@
       if (convertedText === originalText) {
         showNoChangeNotice();
         return 'unchanged';
+      }
+
+      if (textControl) {
+        if (root.value !== originalText) return false;
+        let selectionStart = null;
+        let selectionEnd = null;
+        let selectionDirection = 'none';
+        try {
+          selectionStart = root.selectionStart;
+          selectionEnd = root.selectionEnd;
+          selectionDirection = root.selectionDirection || 'none';
+        } catch (error) {}
+
+        let valuePrototype = root instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+        let valueSetter = Object.getOwnPropertyDescriptor(valuePrototype, 'value')?.set;
+        if (valueSetter) valueSetter.call(root, convertedText);
+        else root.value = convertedText;
+
+        if (selectionStart !== null && selectionEnd !== null) {
+          let start = convertText(pack, originalText.substring(0, selectionStart)).length;
+          let end = convertText(pack, originalText.substring(0, selectionEnd)).length;
+          try {
+            root.setSelectionRange(start, end, selectionDirection);
+          } catch (error) {}
+        }
+
+        let InputEventConstructor = root.ownerDocument.defaultView.InputEvent;
+        let inputEvent = InputEventConstructor ? new InputEventConstructor('input', {
+          bubbles: true,
+          cancelable: false,
+          inputType: 'insertReplacementText',
+          data: null
+        }) : new Event('input', { bubbles: true });
+        root.dispatchEvent(inputEvent);
+        console.info(`[Web Tongwen] ${direction}: 1 text field converted.`);
+        return 'converted';
       }
 
       let changed = [];
